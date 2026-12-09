@@ -37,8 +37,8 @@ class PhysicalUnit(Component):
             self.contracts = offtake_contracts
 
 class Contract(Component):
-    frequency_options = ("hourly", "daily", "monthly", "yearly")
-    frequency_period_map = {"hourly" : 1, "daily" : 24, "monthly" : 30*24, "yearly" : 8760}
+    frequency_options = ("hourly", "daily", "weekly", "monthly", "yearly")
+    frequency_period_map = {"hourly" : 1, "daily" : 24, "weekly": 24*7, "monthly" : 30*24, "yearly" : 8760}
 
     def __init__(self, name:str, parameters:dict = {}, notes:str = "") -> None:
         """
@@ -48,7 +48,10 @@ class Contract(Component):
             parameters (dict, optional): Parameters for the contract.
         """
         super().__init__(name, parameters, notes)
-        _tf = parameters.get("target_frequency")
+        self.update_target_frequency()
+
+    def update_target_frequency(self):
+        _tf = self.parameters.get("target_frequency")
         self.target_frequency = _tf if _tf in self.frequency_options else None
 
 class PPA(Component):
@@ -69,15 +72,16 @@ class Carrier():
         self.name = name
 
 class RenewableFuelPlant():
-    frequency_options = ("hourly", "daily", "monthly", "yearly")
+    frequency_options = ("hourly", "daily", "weekly", "monthly", "yearly")
     frequency_rank = dict(zip(frequency_options, range(len(frequency_options))))
     uncertainties = ["wind", "solar", "price"]
 
-    def __init__(self) -> None:
+    def __init__(self, layout_file=None) -> None:
         self.components = {}
         self.contracts = {}
         self.carriers = {}
         self.ppas = {}
+        self.layout_file = layout_file
 
     def add_ppa(self, ppa) -> None:
         """
@@ -239,6 +243,14 @@ class RenewableFuelPlant():
         """
         return {name: cont for name, cont in self.get_contracts().items() if cont.target_frequency == "monthly"}
 
+    def get_weekly_contracts(self) -> dict:
+        """
+        Get a dict of contracts with weekly target frequency.
+        Returns:
+            list: A dict of contracts with weekly target frequency.
+        """
+        return {name: cont for name, cont in self.get_contracts().items() if cont.target_frequency == "weekly"}
+
     def get_daily_contracts(self) -> dict:
         """
         Get a dict of contracts with daily target frequency.
@@ -258,9 +270,23 @@ class RenewableFuelPlant():
     def to_dict(self) -> dict:
         """ Returns the RFP information as a dict. """
         return self.__dict__
+    
+    def set_capacities_from_file(self, capacity_file:str) -> None:
+        """
+        Set the capacities of the components in the RFP based on a given file.
+        Args:
+            capacity_file (str): The path to the file containing the optimal capacities.
+        """
+        df = pd.read_csv(capacity_file)
+        for _, row in df.iterrows():
+            component_name = row["component"]
+            capacity = row["optimal_capacity"]
+            component = self.get_component(component_name) or self.get_ppa(component_name)
+            if component is not None:
+                component.parameters["capacity"] = capacity
 
-def load_input_data():
-    xls_path = os.path.abspath('./setup_files/hpp_layout.xlsx')
+def load_input_data(layout_file:str = "rfp_layout.xlsx"):
+    xls_path = os.path.abspath('./setup_files/' + layout_file)
     df_components = pd.read_excel(xls_path, sheet_name="Components")
     df_contracts = pd.read_excel(xls_path, sheet_name="Contracts")
     df_carriers = pd.read_excel(xls_path, sheet_name="Carriers")
@@ -268,12 +294,12 @@ def load_input_data():
     scenario_info = pd.read_excel(xls_path, sheet_name="Scenarios")
     return df_components, df_contracts, df_carriers, df_ppas, scenario_info
 
-def create_rfp(scenario_name:str = "default") -> RenewableFuelPlant:
+def create_rfp(scenario_name:str = "", layout_file:str = "rfp_layout.xlsx") -> RenewableFuelPlant:
     """
     Create a renewable fuel plant with defined components (i.e. fixed capacities and such) and contracts.
     """
-    rfp = RenewableFuelPlant()
-    df_components, df_contracts, df_carriers, df_ppas, scenario_info = load_input_data()
+    rfp = RenewableFuelPlant(layout_file=layout_file)
+    df_components, df_contracts, df_carriers, df_ppas, scenario_info = load_input_data(layout_file=layout_file)
     
     for _, row in df_carriers.iterrows():
         rfp.add_carrier(Carrier(name=row["name"]))
@@ -294,18 +320,28 @@ def create_rfp(scenario_name:str = "default") -> RenewableFuelPlant:
     
     # Apply scenario modifications
     for _, row in scenario_info.iterrows():
-        if row.get("Scenario Name", "") == scenario_name:
+        if str(row.get("Scenario Name", "")) == str(scenario_name):
             _type = row.get("Changed Type") # contract, ppa, component
             name = row.get("Changed Object")
             parameter = row.get("Changed Parameter")
             new_value = row.get("New Value")
             if _type == "contract":
                rfp.get_contract(name).parameters[parameter] = new_value
+               if parameter == "target_frequency":
+                   rfp.get_contract(name).update_target_frequency()
             elif _type == "ppa":
                 rfp.get_ppa(name).parameters[parameter] = new_value
             elif _type == "component":
                 rfp.get_component(name).parameters[parameter] = new_value
-    
+    for _, row in scenario_info.iterrows():
+        if str(row.get("Scenario Name", "")) == str(scenario_name):
+            parameter = row.get("Changed Parameter")
+            if parameter in ("volume", "volume_buffer"):
+                name = row.get("Changed Object")
+                vol = rfp.get_contract(name).parameters["volume"]
+                buffer = rfp.get_contract(name).parameters["volume_buffer"]
+                rfp.get_contract(name).parameters["min_volume"] = vol * (1-buffer)
+                rfp.get_contract(name).parameters["max_volume"] = vol * (1+buffer)
     return rfp
 
 # if __name__ == "__main__":

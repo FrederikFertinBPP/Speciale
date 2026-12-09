@@ -1,0 +1,5 @@
+{
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
+    "r.lsp.promptToInstall": false,
+    "python.analysis.autoImportCompletions": true
+}

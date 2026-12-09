@@ -1,0 +1,14 @@
+component,type,optimal_capacity
+Battery Storage,storage,0.0
+Hydrogen Storage,storage,10.386319536205637
+Ammonia Storage,storage,12679.157162752124
+ElectricitySpot,dayahead,976.9
+Grid Connection Point,link,262.777752311409
+Battery Inverter,link,0.0
+Electrolyzer,link,4.264165098990032
+Haber Bosch Plant,link,19.592700355531925
+Hydrogen Pipeline,offtaker,2.0
+Ammonia Shipment,offtaker,30000.0
+SolarPower,ppa,234.422610024552
+WindPower,ppa,397.62573781919883
+HydroPower,ppa,38.74699556759596

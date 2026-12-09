@@ -1,5 +1,6 @@
 import os, glob, csv
-import pickle
+# import pickle
+# import joblib
 import numpy as np
 from collections import namedtuple
 from collections.abc import Iterable
@@ -12,7 +13,8 @@ def set_plotting_style():
     import matplotlib.pyplot as plt
     import seaborn as sns
 
-    sns.set_theme("notebook", font_scale=1.5, style="darkgrid")
+    sns.set_theme("notebook", font_scale=1.5, style="ticks")
+    sns.set_style({'font.family':'serif', 'font.serif':['Times New Roman']})
     plt.rcParams['font.size'] = 16
     # set legend fontsize to 14
     plt.rcParams['legend.fontsize'] = 18
@@ -34,14 +36,15 @@ class expando(object):
     pass
 
 def cache_write(object, file_name, verbose=True):
-    import lzma
+    import joblib
     dn = os.path.dirname(file_name)
     if not os.path.exists(dn):
         os.mkdir(dn)
     if verbose: print("Writing cache...", file_name)
-    with lzma.open(file_name, 'wb') as f:
-        pickle.dump(object, f)
-        # compress_pickle.dump(object, f, compression="lzma", protocol=protocol)
+    # with lzma.open(file_name, 'wb') as f:
+    #     pickle.dump(object, f)
+    #     # compress_pickle.dump(object, f, compression="lzma", protocol=protocol)
+    joblib.dump(object, file_name, compress=('lzma', 3))  # streams, doesn't buffer all in RAM
     if verbose:
         print("Done!")
 
@@ -49,12 +52,12 @@ def cache_exists(file_name):
     return os.path.exists(file_name)
 
 def cache_read(file_name):
-    import lzma
+    import joblib
     if os.path.exists(file_name):
-        with lzma.open(file_name, 'rb') as f:
-            return pickle.load(f)
-    else:
-        return None
+        # with lzma.open(file_name, 'rb') as f:
+        #     return pickle.load(f)
+        return joblib.load(file_name)
+    return None
 
 ## Helper functions for saving/loading a time series
 def load_time_series(experiment_name, exclude_empty=True):
@@ -121,13 +124,13 @@ def _get_dir_path(experiment_name):
     for exp in experiments: # Load only the most recent experiment
         file_list = tuple(exp.split('-'))
         if len(file_list) == 5:
-            name, _, runtime, _, t_stamp = file_list
+            name, _, t_stamp, _, runtime = file_list
         else:
             continue
         if name == experiment_name:
             if int(t_stamp) > t: # Just get the most recent experiment - should manually be changed if we want an older run.
                 t = int(t_stamp)
-                dir_path = folder + experiment_name + "-runtime-" + runtime + "-tstamp-" + t_stamp
+                dir_path = folder + experiment_name + "-tstamp-" + t_stamp + "-runtime-" + runtime
     return dir_path
 
 def load_trajectories(experiment_name, ):
@@ -146,8 +149,6 @@ def load_stats(experiment_name, csv_version=False):
             return cache_read(dir_path + "/stats.pkl") # trajectories
     else:
         return []
-
-from collections.abc import Iterable
 
 class Flattener:
     def __init__(self, sep=';', sep_iter='?'):

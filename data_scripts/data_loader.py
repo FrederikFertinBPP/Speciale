@@ -1,15 +1,51 @@
-import pandas as pd
-import numpy as np
 import os
-import json
-import requests
-from common_scripts.utils import log_transform, delog_transform
-from entsoe import EntsoePandasClient
-from astral import LocationInfo
-from astral.sun import sun
-import matplotlib.pyplot as plt
+import pandas as pd
 
-# Token for ENTSO-E Transparency Platform: ea0b03ee-267d-4a52-b1c6-15ed7d94b79a
+# Token for ENTSO-E Transparency Platform: 134329c1-a120-4b33-8fa1-c96e9b46af59
+def get_fossil_prices(hourly_index, price_indicator="c"):
+    path = "historical_data/commodity_prices/"
+    def _concat(df1, df2):
+        df = pd.concat([df1,df2])
+        df.index = pd.to_datetime([pd.Timestamp(t,unit="s") for t in df["t"]],utc=True)
+        df = df.sort_index()
+        df = df.drop_duplicates(subset="t")
+        return df
+    df_gas_monthly = pd.read_json(f"{path}gas_futures_monthly.json")
+    df_gas_weekly = pd.read_json(f"{path}gas_futures_weekly.json")
+    df_gas = _concat(df_gas_monthly, df_gas_weekly)
+
+    df_oil_monthly = pd.read_json(f"{path}oil_brent_monthly.json")
+    df_oil_weekly = pd.read_json(f"{path}oil_brent_weekly.json")
+    df_oil = _concat(df_oil_monthly, df_oil_weekly)
+    
+    df_ets = pd.read_excel(f"{path}prices_eu_ets_all.xlsx",sheet_name="Data")
+    df_ets.index = pd.to_datetime(df_ets["datetime"],utc=True)
+    df_ets = df_ets.sort_index()
+    df_ets = df_ets.drop_duplicates(subset="datetime")
+    
+    def _add_series(df,column,series,key,):
+        df = df.copy()
+        series_lim = series.loc[(series.index >= df.index[0]) & (series.index <= df.index[-1]),key]
+        row_indexer_df = [t in series_lim.index for t in df.index]
+        df.loc[row_indexer_df, column] = series_lim.values
+        df.loc[df.index[0],column] = series.iloc[max(0, sum(series.index <= df.index[0])-1)][key]
+        df.loc[df.index[-1],column] = series.iloc[min(sum(series.index < df.index[-1]), len(series)-1)][key]
+        return df
+
+    # hourly_index = pd.to_datetime(pd.date_range(start="2010-01-01", end="2025-12-31"),utc=True)
+    df = pd.DataFrame(index=hourly_index, columns=["gas","oil","ets"], dtype=float)
+    df = _add_series(df, "gas", df_gas, price_indicator)
+    df = _add_series(df, "oil", df_oil, price_indicator)
+    df = _add_series(df, "ets", df_ets, "price")
+    df = df.interpolate()
+
+    # Get gas price without ETS price, as the model will have ETS price as a separate feature.
+    # This is to avoid the model learning the relation between gas and ETS price, which is not causal and may change in the future.
+    mmbtu_to_gj = 1.055056 # GJ/MMBtu
+    gas_emission_factor = 0.0501 # tCO2/GJ
+    df["gas_with_ets"] = df["gas"] + df["ets"] * gas_emission_factor * mmbtu_to_gj
+
+    return df
 
 class DataLoader:
     time_columns = ['is_weekend', 'is_winter', 'is_summer', 'is_spring', 'is_autumn', 'is_day']
@@ -28,6 +64,9 @@ class DataLoader:
         Returns:
         - df: original DataFrame with 'sunrise' and 'sunset' columns added
         """
+        from astral.sun import sun
+        from astral import LocationInfo
+
         location = LocationInfo(city_name, country, timezone, latitude, longitude)
 
         # Create sunrise/sunset columns
@@ -70,37 +109,44 @@ class DataLoader:
         if drop_columns is not None:
             df = df.drop([drop_columns], axis=1)
         return df
-    
 
 class HistoricalData(DataLoader):
     # Define API endpoint and parameters
     URL = "https://api.energidataservice.dk/dataset/"
-    ENTSOE_TOKEN = '39306393-0570-4890-8253-8f407431f951'
+    ENTSOE_TOKEN = os.getenv("ENTSOE_API_TOKEN")
 
     def __init__(self,
-                 start      :pd.Timestamp,
-                 end        :pd.Timestamp,
-                 priceArea  :list           = [""],
-                 limit      :int            = 1000000,
-                 country_code    :str       = "PT",
-                 server     :str            = "ENTSOE",
+                 start:pd.Timestamp,
+                 end:pd.Timestamp,
+                 priceArea:list     = [""],
+                 limit:int          = 1000000,
+                 country_code:str   = "PT",
+                 server:str         = "ENTSOE",
+                 load_data:bool     = True,
+                 create_time_features:bool = True,
                  ):
         self.filepath = 'historical_data/clean_dataframes/' +'server-' + server + 'country-' + country_code + "_".join(priceArea) + str(start).split(' ')[0] + 'to' + str(end).split(' ')[0] + '.csv'
         self.country = country_code
         self.start, self.end = start, end
         self.server, self.limit, self.priceArea = server, limit, priceArea
-        self.load_capacity_data()
-        self.get_price_and_generation_data()
+        self.create_time_features = create_time_features
+        if load_data:
+            self.load_capacity_data()
+            self.get_price_and_generation_data()
     
     def get_price_and_generation_data(self):
         # Load generation and price data
+        import os
         if os.path.exists(self.filepath):
             self.data = pd.read_csv(self.filepath, index_col=0)
             self.data = self.data.set_index(pd.to_datetime(self.data.index, utc=True))
         else:
             if self.server == 'ENTSOE':
                 self.data = self.get_data_from_entsoe()
+                df_fossil = get_fossil_prices(self.data.index)
+                self.data = pd.concat([self.data, df_fossil], axis=1)
             elif self.server == 'EnergiDataService':
+                import json
                 self.params = {
                     "start": str(self.start).split('+')[0],  # Start date/time in Danish time
                     "end": str(self.end).split('+')[0],    # End date/time (exclusive)
@@ -114,13 +160,15 @@ class HistoricalData(DataLoader):
             else:
                 raise(KeyError("Data server/source not known."))
             # self.data = self.data.drop(self.data.loc[self.data.isna().any(axis=1)].index)
-            # self.data = self._fill_missing_hours(self.data)
+            # self.data = self._fill_missing_generation_hours(self.data)
             self.data.to_csv(self.filepath, index=True)
-        self.data = self._create_seasonal_features(df=self.data[['price', 'wind', 'solar']], prod_columns=['wind', 'solar'])
-        self.data['log_wind'] = log_transform(self.data['wind'])
-        self.data['log_solar'] = log_transform(self.data['solar'])
+        if self.create_time_features:
+            self.data = self._create_seasonal_features(df=self.data, prod_columns=['wind', 'solar'])
+            from common_scripts.utils import log_transform
+            self.data['log_wind'] = log_transform(self.data['wind'])
+            self.data['log_solar'] = log_transform(self.data['solar'])
 
-    def load_capacity_data(self):
+    def load_capacity_data(self, filepath='historical_data/wind_solar_capacity_PT.csv'):
         # Taken from ENTSO-E Transparency Platform (does not match generation data):
         # directory = 'historical_data'
         # file = self.country + '_installed_capacities.csv'
@@ -133,7 +181,7 @@ class HistoricalData(DataLoader):
         # years = [int(y.split(" ")[0]) for y in solar_caps.columns[1:]]
         # self.caps = pd.DataFrame(index=years,
         #                          data={'wind' : w_c.astype(float), 'solar' : s_c.astype(float)})
-        df = pd.read_csv('historical_data/wind_solar_capacity_PT.csv')
+        df = pd.read_csv(filepath)
         df.index = [pd.Period(df['Year'].iloc[q].astype(str) + '-' + df["Month"].iloc[q].astype(str)) for q in range(len(df))]
         df.columns = ["Year", "Month", "wind", "solar"]
         self.caps = df[['wind', 'solar']]
@@ -152,22 +200,56 @@ class HistoricalData(DataLoader):
         #                          data={'wind' : w_c.astype(float), 'solar' : s_c.astype(float)})
 
     def get_data_from_entsoe(self):
+        from entsoe import EntsoePandasClient
         self.client = EntsoePandasClient(api_key=self.ENTSOE_TOKEN) # Object to query data through
 
-        df_prices   = self.client.query_day_ahead_prices(country_code=self.country,start=self.start,end=self.end-pd.Timedelta(1, 'h'))
-        df = pd.DataFrame(index = pd.to_datetime(df_prices.index, utc=True))
-        df['price'] = df_prices
+        # Load Price Data
+        df_prices   = self.client.query_day_ahead_prices(country_code=self.country,start=self.start,end=self.end+pd.Timedelta(23, 'h'))
+        df_prices   = df_prices.loc[df_prices.index.minute==0]
+        df_id       = self.client.query_imbalance_prices(country_code="PT",start=self.start,end=self.end+pd.Timedelta(24, 'h'))
+        df_id       = df_id.loc[df_id.index.minute==0]
 
-        df_generation = self.client.query_generation(country_code=self.country, start=self.start, end=self.end)
+        # self.client.query_intraday_prices(country_code=self.country,start=self.start,end=self.end+pd.Timedelta(23, 'h'), sequence=1)
+        
+        # Load Capacity Data
+        # df_capacity = self.client.query_installed_generation_capacity()
+        # df_capacity = self.client.query_installed_generation_capacity(country_code=self.country,start=self.start,end=self.end+pd.Timedelta(24, 'h'))
+        # df_capacity_per_unit = self.client.query_installed_generation_capacity_per_unit(country_code=self.country,start=self.start,end=self.end+pd.Timedelta(24, 'h'))
+        # self.client.query_offered_capacity()
+
+        # Load Load Data
+        df_load = self.client.query_load_and_forecast(country_code=self.country,start=self.start,end=self.end+pd.Timedelta(24, 'h'))
+        df_load = self._fill_missing_generation_hours(df_load)
+
+        # Load Generation Data
+        df_generation = self.client.query_generation(country_code=self.country, start=self.start, end=self.end+pd.Timedelta(24, 'h'))
         df_generation = df_generation.fillna(0)
         df_generation.index = pd.to_datetime(df_generation.index, utc=True)
-        df_generation = self._fill_missing_hours(df_generation)
+        df_generation = self._fill_missing_generation_hours(df_generation)
+        
+        # Create Combined Dataframe
+        df = pd.DataFrame(index = pd.to_datetime(df_prices.index, utc=True))
+        df['price'] = df_prices
+        df = self._fill_missing_price_hours(df)
+        
         _sub_index  = 'Actual Aggregated'
         df.loc[df.index.isin(df_generation.index), 'solar'] = df_generation[('Solar',_sub_index)]
         df.loc[df.index.isin(df_generation.index), 'wind']  = df_generation[('Wind Onshore',_sub_index)] + (df_generation[('Wind Offshore',_sub_index)] if 'Wind Offshore' in df_generation.columns else 0)
+
+        df[df_load.columns] = df_load.copy()
+        df["Residual Load"] = df["Actual Load"] - df["solar"] - df["wind"]
+
+        id_columns = [f"Imbalance {col}" for col in df_id.columns]
+        df[id_columns] = df_id.copy()
+        missing_imbalances = df.isna().max(axis=1)
+        da_prices_corresponding = df.loc[missing_imbalances, 'price'].values
+        import numpy as np
+        df.loc[missing_imbalances, id_columns] = np.transpose([da_prices_corresponding]*2)
+        
         return df
 
     def _get_response(self, url):
+        import requests
         # Make the request
         response = requests.get(url, params=self.params)
         data = response.json()
@@ -176,7 +258,7 @@ class HistoricalData(DataLoader):
         df['HourUTC'] = pd.to_datetime(df['HourUTC'])
         return df
     
-    def _fill_missing_hours(self, df):
+    def _fill_missing_generation_hours(self, df):
         all_hours = df.index
         all_consecutive_hours = pd.date_range(start=df.index[0], end=df.index[-1], freq='h')
         missing_hours = sorted(set(all_consecutive_hours) - set(all_hours))
@@ -185,7 +267,16 @@ class HistoricalData(DataLoader):
             row = df.loc[df.index == copied_hour]
             row.index = [hour]
             df = pd.concat([df.loc[df.index < hour], row, df.loc[df.index > hour]])
-        return df  
+        return df
+    
+    def _fill_missing_price_hours(self, df):
+        missing_hours = sorted(set(df.loc[df.isna().any(axis=1)].index))
+        for hour in missing_hours:
+            copied_hour = hour - pd.Timedelta(1, 'day')
+            row = df.loc[df.index == copied_hour]
+            row.index = [hour]
+            df = pd.concat([df.loc[df.index < hour], row, df.loc[df.index > hour]])
+        return df
 
     def _load_electricity_data(self):
         url = self.URL + "Elspotprices"
@@ -203,12 +294,13 @@ class HistoricalData(DataLoader):
         df = df[['HourUTC','ForecastType','ForecastCurrent','ForecastDayAhead']]
         wind = df.loc[df['ForecastType'] == 'Offshore Wind']
         solar = df.loc[df['ForecastType'] == 'Solar']
-        wind = self._fill_missing_hours(wind) # Fill in hours of missing data
-        solar = self._fill_missing_hours(solar)
+        wind = self._fill_missing_generation_hours(wind) # Fill in hours of missing data
+        solar = self._fill_missing_generation_hours(solar)
         return wind, solar
 
-
 def historical_price_inspection(data_object : HistoricalData):
+    import numpy as np
+    import matplotlib.pyplot as plt
     # Constants
     h2_price_eur_per_mwh = 3 * 0.7 * (120 / 3.6)  # 3 €/kg example
     data = data_object.data.copy()

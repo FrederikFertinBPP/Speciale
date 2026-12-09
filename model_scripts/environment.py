@@ -1,40 +1,42 @@
-
+import os
 import gymnasium as gym
 import numpy as np
 import pandas as pd
-from collections import deque
-from common_scripts.utils import cache_read
-from common_scripts.RFP_initialization import RenewableFuelPlant, create_rfp
+from common_scripts.RFP_initialization import RenewableFuelPlant
 from data_scripts.data_generator_v2 import DataForecaster
-from sklearn.preprocessing import MinMaxScaler
+from data_scripts.data_loader import HistoricalData
 from time import time as get_unix_time
-import copy
-from dateutil.relativedelta import relativedelta
-import os
 from model_scripts.hourly_models import ShieldLPModel, HourlyDeterministicLPModel, HourlyRecourseModel, ShieldRecourseModel
 
 def get_env(env_class:gym.Env,
-            allow_spot_buy=True,
-            balancing_market=False,
-            verbose=False,
-            load_data=False,
-            scenario_name:str="default",
+            env_config:dict={},
+            scenario_name:str="",
+            data_cache_id:str="Anders",
+            layout_file:str="article.xlsx",
+            use_optimized_capacities = False,
             ):
-    rfp = create_rfp(scenario_name=scenario_name)
+    from common_scripts.RFP_initialization import create_rfp
+    rfp = create_rfp(scenario_name=scenario_name, layout_file=layout_file)
+    if use_optimized_capacities:
+        rfp.set_capacities_from_file(f"setup_files/results/{layout_file.split('.')[0]}/new_optimal_capacities-chosen.csv")
 
-    forecaster = DataForecaster(from_pickle=True, cache_id="Anders")
-    forecaster = forecaster.unpickle()
-    forecaster.t_init = forecaster.test_data.index[0]
-
-    ### Scenario specification: Could be predefined in excel file.
-    # if allow_spot_buy:
-    #     rfp.get_contract('Ammonia1').parameters['volume'] = rfp.get_component("Haber Bosch Plant").parameters.get('capacity') * 8760 / (2 if allow_spot_buy else 5)  # 50% capacity contracted
-
-    env = env_class(rfp=rfp, forecaster=forecaster, decision_horizon=24,
-                    allow_spot_buy = allow_spot_buy, verbose=verbose,
-                    balancing_market=balancing_market, load_data=load_data,
-                    )
-
+    if env_config.get("load_data", False):
+        start   = pd.Timestamp('20150101', tz='UTC')
+        end     = pd.Timestamp('20251231', tz='UTC')
+        data_object = HistoricalData(start=start, end=end, country_code='PT', server='ENTSOE', create_time_features=False)
+        from common_scripts.utils import expando
+        forecaster_shell = expando()
+        forecaster_shell.t_init = env_config.get("episode_start", pd.Timestamp('20170101', tz='UTC'))
+        forecaster_shell.cache_id = ""
+        forecaster_shell.database = data_object
+        forecaster = forecaster_shell
+    else:
+        forecaster = DataForecaster(from_pickle=True, cache_id=data_cache_id)
+        forecaster = forecaster.unpickle()
+        forecaster.t_init = forecaster.test_data.index[0]
+    
+    env = env_class(rfp=rfp, forecaster=forecaster, decision_horizon=24, **env_config)
+    
     return env
 
 
@@ -55,7 +57,7 @@ class VRESystemToAssetMapping:
         return np.clip(self.model(*args, **kwds), 0, 1)
 
 
-class RFPShieldEnv(gym.Env):
+class RFPBaseEnv(gym.Env):
     """ Environment, which allows for operating a Renewable Fuel Plant in a rolling horizon fashion. """
     realization_memory_size = 24
     
@@ -64,6 +66,7 @@ class RFPShieldEnv(gym.Env):
                  forecaster:DataForecaster = None,
                  decision_horizon:int = 24, # Unit: hours
                  allow_spot_buy = True,
+                 inflexible:bool = False,
                  normalize:bool = False,
                  verbose:bool = False,
                  balancing_market:bool = False,
@@ -78,12 +81,14 @@ class RFPShieldEnv(gym.Env):
         self.original_forecaster = forecaster
         self.decision_horizon = decision_horizon # Decision horizon in hours
         self.allow_spot_buy = allow_spot_buy
+        self.enforce_rfnbo = kwargs.get("enforce_rfnbo", False)
+        self.inflexible = inflexible
         # Whether to normalize the state and action spaces (dependent on the algorithm used for decision-making)
         # Should maybe be set by the agent instead?
         self.normalize_step = normalize
         self.balancing_market = balancing_market
         self.load_data = load_data
-        self.scenario_name = "" if (forecaster is None) else forecaster.cache_id
+        self.data_cache_id = "" if (forecaster is None) else forecaster.cache_id
         self.scenario_number = -1
         self.verbose = verbose
 
@@ -93,6 +98,7 @@ class RFPShieldEnv(gym.Env):
         self.forecaster = None # Placeholder for the currently used initialization of forecaster.
 
         """ Retrieve mappers, which produce VRE profiles for single assets, given a system level production profile. """
+        from common_scripts.utils import cache_read
         cache_path_mappers = os.getcwd() + "/models/plant_models/"
         solar_mapper = cache_read(cache_path_mappers + "solar.pkl")
         self.solar_mapper = VRESystemToAssetMapping(solar_mapper)
@@ -116,15 +122,6 @@ class RFPShieldEnv(gym.Env):
             self.action_identity += ['dayahead-ElectricitySpot-ba_buy', 'dayahead-ElectricitySpot-ba_sell']
         
         self._set_observation_space()
-
-        shield_class = ShieldRecourseModel if self.balancing_market else ShieldLPModel
-        self.shield = shield_class(self,
-                                    rfp,
-                                    decision_horizon=decision_horizon,
-                                    solver='gurobi',
-                                    allow_spot_buy=allow_spot_buy,
-                                    )
-        self.shield.initialize_model()
         
         """ Define the action space """
         # The action space consists of four actions:
@@ -158,6 +155,7 @@ class RFPShieldEnv(gym.Env):
                             shape = (self.decision_horizon, len(self.action_identity)), dtype = np.float64)
         
         # Define scaler for normalizing the action space
+        from sklearn.preprocessing import MinMaxScaler
         self.action_scaler = MinMaxScaler(feature_range=(0, 1))
         self.action_scaler.fit(np.vstack([self.action_space.low, self.action_space.high]))
 
@@ -173,6 +171,7 @@ class RFPShieldEnv(gym.Env):
                          "forecaster": forecaster_id,
                          "balancing_market": balancing_market,
                          "allow_spot_buy": self.allow_spot_buy,
+                         "inflexible": inflexible,
                         }
 
     def _set_state_space(self):
@@ -247,6 +246,8 @@ class RFPShieldEnv(gym.Env):
                     c.append(t.minute/60) # If we want to go to sub-hourly operations.
                 if freq=='daily':
                     c.append(t.hour/24)
+                if freq=='weekly':
+                    c.append(t.hour/(24*7))
                 if freq=='monthly':
                     c.append(t.day/t.days_in_month)
                 if freq=='yearly':
@@ -289,12 +290,13 @@ class RFPShieldEnv(gym.Env):
                     a[t] = 1
                 if availability_frequency=='daily':
                     a[t] = int(time.hour == 23)
+                if availability_frequency=='weekly':
+                    a[t] = int(time.day_of_week == 6 and time.hour == 23)
                 if availability_frequency=='monthly':
                     a[t] = int(time.is_month_end and time.hour == 23)
                 if availability_frequency=='yearly':
                     a[t] = int(time.is_year_end and time.hour == 23)
             availabilities.append(a)
-        
         self.offtaker_context = np.transpose(np.asarray(availabilities))
 
     def _set_price_context(self):
@@ -335,8 +337,8 @@ class RFPShieldEnv(gym.Env):
         forecast_prices = self.price_context
         X_forecast = pd.DataFrame(data={"price":forecast_prices, "wind":wind, "solar":solar})
         X_real = pd.DataFrame(data={"price":real_prices, "wind":wind, "solar":solar})
-        forecast_emissions = self.emissions_model(X_forecast) / 1000 # Convert to unit tCO2/MWh.
-        real_emissions = self.emissions_model(X_real) / 1000 # Convert to unit tCO2/MWh.
+        forecast_emissions = self.emissions_model(X_forecast) # Convert to unit tCO2/MWh.
+        real_emissions = self.emissions_model(X_real) # Convert to unit tCO2/MWh.
 
         self.realized_emissions.extend(real_emissions)
         self.emissions_context = forecast_emissions
@@ -366,15 +368,19 @@ class RFPShieldEnv(gym.Env):
         """
         # Reset core and stochastic components of environment:
         super().reset(seed=seed)
+        import copy
         self.forecaster = copy.deepcopy(self.original_forecaster) # self.forecaster.set_seed(np.random.randint(low=0,high=2**30))
         self.time = self.forecaster.t_init
+        from dateutil.relativedelta import relativedelta # NOTE: Consider changing to pd.Dateoffset()
         self.episode_end = self.forecaster.t_init + relativedelta(years=+1) - pd.Timedelta(1, 'hour') # Episodic implementation
         self.scenario_number += 1
         if options is not None:
             self.scenario_number = options.get("scenario_number", self.scenario_number)
+            self.episode_end = options.get("episode_end", self.episode_end)
         
-        self.scenario_path = f"scenario_data/{self.scenario_name}_scenario_{self.scenario_number}/"
-
+        self.scenario_path = f"scenario_data/{self.data_cache_id}_scenario_{self.scenario_number}/"
+        
+        from collections import deque
         self.realized_prices    = deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
         self.realized_ppa       = [deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size) for _ in range(self.observation_space["context"]["ppas"].shape[1])]
         self.realized_emissions = deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
@@ -387,39 +393,10 @@ class RFPShieldEnv(gym.Env):
         self._set_context()
 
         obs = self._get_obs()
-        info = {"time": self.time,}
+        info = {"time": self.time, "end_time": self.episode_end}
         self.episode_unix_start = get_unix_time()
 
         return obs, info
-
-    def activate_shield(self, action):
-        """ Solve flows for the next 24 hours of operation with fixed decisions.
-            We are realizing the plant operation and changing setpoints only when current solution is infeasible.
-        """
-        # Set up dictionaries:
-        supplier_cf = {}
-        for ix, (name, ppa) in enumerate(self.rfp.get_ppas().items()):
-            cf = {(name, t): self.ppa_context[t,ix] for t in range(self.decision_horizon)}
-            supplier_cf = {**supplier_cf, **cf}
-        time_index = pd.to_datetime(pd.date_range(start=self.time, end=self.time+pd.Timedelta(self.decision_horizon-1, 'h'), freq='h'), utc=True)
-        datetime_data = {t: time_index[t] for t in range(self.decision_horizon)}
-
-        # Chosen actions
-        chosen_actions = {(name, t): action[t, ix] for ix, name in enumerate(self.action_identity) for t in range(self.decision_horizon)}
-
-        data = { # Set up the necessary data for the LP Concrete Model
-            None: {
-                'T_datetime': datetime_data,
-                'init_soc': dict(zip(self.storage_names, self.storage_state)),
-                'supplier_cf': supplier_cf,
-                'init_contract_status' : dict(zip(self.contract_names, self.contract_state)),
-                'chosen_actions': chosen_actions,
-            }
-        }
-
-        self.shield.build_concrete_instance(data=data)
-        self.shield.run(verbose=False)
-        return self.shield.get_actions()
 
     def _get_prices_and_emissions_for_step(self, horizon, terminated):
         # Realize prices - already done when context is set.
@@ -496,6 +473,60 @@ class RFPShieldEnv(gym.Env):
         
         return reward, info
 
+
+class RFPShieldEnv(RFPBaseEnv):
+    def __init__(self,
+                 rfp:RenewableFuelPlant,
+                 forecaster:DataForecaster = None,
+                 decision_horizon:int = 24, # Unit: hours
+                 allow_spot_buy = True,
+                 inflexible:bool = False,
+                 normalize:bool = False,
+                 verbose:bool = False,
+                 balancing_market:bool = False,
+                 load_data = True,
+                 **kwargs,
+                 ):
+        super().__init__(rfp, forecaster, decision_horizon, allow_spot_buy, inflexible, normalize, verbose, balancing_market, load_data, **kwargs)
+        shield_class = ShieldRecourseModel if self.balancing_market else ShieldLPModel
+        self.shield = shield_class(self,
+                                    rfp,
+                                    decision_horizon=decision_horizon,
+                                    solver='gurobi',
+                                    allow_spot_buy=allow_spot_buy,
+                                    inflexible=inflexible,
+                                    )
+        self.shield.initialize_model()
+
+    def activate_shield(self, action):
+        """ Solve flows for the next 24 hours of operation with fixed decisions.
+            We are realizing the plant operation and changing setpoints only when current solution is infeasible.
+        """
+        # Set up dictionaries:
+        supplier_cf = {}
+        for ix, (name, ppa) in enumerate(self.rfp.get_ppas().items()):
+            cf = {(name, t): self.ppa_context[t,ix] for t in range(self.decision_horizon)}
+            supplier_cf = {**supplier_cf, **cf}
+        time_index = pd.to_datetime(pd.date_range(start=self.time, end=self.time+pd.Timedelta(self.decision_horizon-1, 'h'), freq='h'), utc=True)
+        datetime_data = {t: time_index[t] for t in range(self.decision_horizon)}
+
+        # Chosen actions
+        chosen_actions = {(name, t): action[t, ix] for ix, name in enumerate(self.action_identity) for t in range(self.decision_horizon)}
+
+        data = { # Set up the necessary data for the LP Concrete Model
+            None: {
+                'T_datetime': datetime_data,
+                'init_soc': dict(zip(self.storage_names, self.storage_state)),
+                'supplier_cf': supplier_cf,
+                'init_contract_status' : dict(zip(self.contract_names, self.contract_state)),
+                'chosen_actions': chosen_actions,
+            }
+        }
+
+        self.shield.build_concrete_instance(data=data)
+        self.shield.run(verbose=False)
+        return self.shield.get_actions()
+
     def _step(self, action):
         """
         Perform a step in the environment with the given action.
@@ -520,6 +551,7 @@ class RFPShieldEnv(gym.Env):
         # --- Update context ---
         self.time += pd.Timedelta(self.decision_horizon, 'h')
         info["time"] = self.time
+        info["end_time"] = self.episode_end
         
         self._set_context(terminated=terminated)
 
@@ -549,25 +581,96 @@ class RFPShieldEnv(gym.Env):
             return self._step(action)
 
 
-class RFPYearEnv(RFPShieldEnv):
-    def __init__(self, rfp, forecaster = None, allow_spot_buy=True, normalize = False, verbose = False, load_data=True, **kwargs):
+class RFPModelActionsEnv(RFPBaseEnv):
+    step_with_hourly_model = True
+
+    def _step(self, action, hourly_model):
+        """
+        Perform a step in the environment with the given action.
+        Args:
+            action np.array: The actions to take. shape:(decision_horizon, n_actions)
+        Returns:
+            tuple: A tuple containing the next state, reward, terminated flag, truncated flag, and additional info.
+        """
+        # Compute shielded actions and get correction penalty (0 if not needed).
+        
+        objective, truncated = hourly_model.get_objective()
+
+        if not truncated:
+            # --- Update state ---
+            self.storage_state = np.asarray(list(hourly_model.decision_results.final_soc.values()))
+            self.contract_state = np.asarray(list(hourly_model.decision_results.final_contract_status.values()))
+
+        terminated = self.time + pd.Timedelta(self.decision_horizon, 'h') >= self.episode_end # Terminate episode after one year of operations
+
+        if not truncated:
+            reward, info = self._get_reward_and_info(hourly_model, truncated, terminated)
+        else:
+            reward, info = 0, {}
+        
+        # We also save the current state in the info for possible flexible access.
+        # --- Update context ---
+        self.time += pd.Timedelta(self.decision_horizon, 'h')
+        info["time"] = self.time
+        info["end_time"] = self.episode_end
+
+        self._set_context(terminated=terminated)
+
+        obs = self._get_obs()
+
+        if truncated or terminated:
+            info["episode_runtime"] = get_unix_time() - self.episode_unix_start
+
+        return obs, reward, terminated, truncated, info
+
+    def _normalized_step(self, normalized_action, hourly_model):
+        # Denormalize the action to the original action space
+        action = self.action_scaler.inverse_transform(normalized_action)
+        return self._step(action, hourly_model)
+
+    def step(self, action, hourly_model):
+        """
+        Perform a step in the environment with the given normalized action.
+        Args:
+            action (np.array): The action in the range [0, 1].
+        Returns:
+            tuple: A tuple containing the next state, reward, terminated flag, truncated flag, and additional info.
+        """
+        if self.normalize_step:
+            return self._normalized_step(action, hourly_model)
+        else:
+            return self._step(action, hourly_model)
+
+
+class RFPYearEnv(RFPModelActionsEnv):
+    def __init__(self, rfp, forecaster = None, allow_spot_buy=True,
+                 inflexible=False, normalize = False, verbose = False,
+                 load_data=True, **kwargs):
         self.original_forecaster = forecaster
         t = self.original_forecaster.t_init
+        from dateutil.relativedelta import relativedelta
         t_end = self.original_forecaster.t_init + relativedelta(years=+1) # Episodic implementation
         horizon = (t_end - t).days * 24 # Number of hours in the year.
         self.realization_memory_size = horizon
-        super().__init__(rfp, forecaster, decision_horizon=horizon, allow_spot_buy=allow_spot_buy, normalize=normalize, verbose=verbose, load_data=load_data)
-        self.pfm = HourlyDeterministicLPModel(rfp, decision_horizon=horizon, solver='gurobi', allow_spot_buy=allow_spot_buy)
+        self.backcasting = kwargs.get("backcasting", True)
+        super().__init__(rfp, forecaster, decision_horizon=horizon, allow_spot_buy=allow_spot_buy, inflexible=inflexible, normalize=normalize, verbose=verbose, load_data=load_data)
+        self.pfm = HourlyDeterministicLPModel(rfp, decision_horizon=horizon, solver='gurobi', allow_spot_buy=allow_spot_buy, inflexible=inflexible)
         self.pfm.initialize_model()
 
     def _set_ppa_context(self):
         # Realize VRE PPA availability for the next decision horizon (typically 24 hours)
         if self.load_data:
             system_solar_realization, system_wind_realization = [],[]
-            for day in range((self.episode_end - self.time).days+1):
-                timestamp_str = (self.time+pd.Timedelta(day,'days')).strftime("%Y%m%d")
-                system_solar_realization += list(pd.read_csv(f"{self.scenario_path}solar_{timestamp_str}.csv")['solar'].values)
-                system_wind_realization += list(pd.read_csv(f"{self.scenario_path}wind_{timestamp_str}.csv")['wind'].values)
+            for day in range(int(self.realization_memory_size/24)):
+                if self.backcasting:
+                    timestamp_str = (self.time+pd.Timedelta(day,'days')).strftime("%Y-%m-%d")
+                    df = pd.read_csv(f"{self.forecast_path}forecast_{timestamp_str}.csv")
+                    system_solar_realization += list(df['solar'].values)
+                    system_wind_realization += list(df['wind'].values)
+                else:
+                    timestamp_str = (self.time+pd.Timedelta(day,'days')).strftime("%Y%m%d")
+                    system_solar_realization += list(pd.read_csv(f"{self.scenario_path}solar_{timestamp_str}.csv")['solar'].values)
+                    system_wind_realization += list(pd.read_csv(f"{self.scenario_path}wind_{timestamp_str}.csv")['wind'].values)
             self.system_solar_realization = np.asarray(system_solar_realization)
             self.system_wind_realization = np.asarray(system_wind_realization)
         else:
@@ -588,10 +691,15 @@ class RFPYearEnv(RFPShieldEnv):
         # Realize prices - updates the forecaster object by including the new realizations.
         if self.load_data:
             price_forecast, price_realization = [], []
-            for day in range((self.episode_end - self.time).days+1):
-                timestamp_str = (self.time+pd.Timedelta(day,'days')).strftime("%Y%m%d")
-                price_forecast += list(pd.read_csv(f"{self.scenario_path}forecast_{timestamp_str}_0.csv", usecols=["price"], nrows=24)['price'].values)
-                price_realization += list(pd.read_csv(f"{self.scenario_path}prices_{timestamp_str}.csv")['price'].values)
+            for day in range(int(self.realization_memory_size/24)):
+                if self.backcasting:
+                    timestamp_str = (self.time+pd.Timedelta(day,'days')).strftime("%Y-%m-%d")
+                    price_forecast += list(pd.read_csv(f"{self.forecast_path}forecast_{timestamp_str}.csv", usecols=["price"], nrows=24)['price'].values)
+                    price_realization += list(self.forecaster.database.data.loc[self.time:self.time+pd.Timedelta(23,'h'),"price"].values)                    
+                else:
+                    timestamp_str = (self.time+pd.Timedelta(day,'days')).strftime("%Y%m%d")
+                    price_forecast += list(pd.read_csv(f"{self.scenario_path}forecast_{timestamp_str}_0.csv", usecols=["price"], nrows=24)['price'].values)
+                    price_realization += list(pd.read_csv(f"{self.scenario_path}prices_{timestamp_str}.csv")['price'].values)
             price_forecast = np.asarray(price_forecast)
         else:
             price_forecast = self.forecaster.forecast(start=self.time, end=self.time+pd.Timedelta(self.decision_horizon-1, 'h'), n_forecasts=1)[0]['price'].values
@@ -599,9 +707,20 @@ class RFPYearEnv(RFPShieldEnv):
         self.realized_prices.extend(price_realization)
         self.price_context = price_forecast
 
-    def _get_reward_and_info(self, hourly_model, truncated, terminated, shield_penalty=0):
+    def _get_obs(self):
+        """ Convert internal state to observation format.
+        Returns:
+            dict: Observation of state and context
+        """
+        self.state   = {"storages": self.storage_state, "contracts": self.contract_state}
+        self.context = {"time": self.time_context, "ppas": self.ppa_context, "offtakers": self.offtaker_context,
+                        "prices": self.price_context, "emissions": self.emissions_context,
+                        "realized_prices": np.asarray(list(self.realized_prices)),}
+        return {"state": self.state, "context": self.context}
+
+    def _get_reward_and_info(self, hourly_model, truncated, terminated):
         """ Calculate the reward based on the actions taken. """
-        reward, info = super()._get_reward_and_info(hourly_model, truncated, terminated, shield_penalty)
+        reward, info = super()._get_reward_and_info(hourly_model, truncated, terminated)
 
         prices = info["electricity_price"]
 
@@ -635,63 +754,38 @@ class RFPYearEnv(RFPShieldEnv):
         
         return reward, info
 
+    def reset(self, scenario_path: str = "Historicals/historical_forecasts/SOTA1_0year", *, seed: int | None = None, options = None):
+        self.forecast_path = f"scenario_data/{scenario_path}/"
+        obs, info = super().reset(seed=seed, options=options)
+        self.scenario_path = f"scenario_data/{scenario_path}/"
+        return obs, info
 
-class RFPEnv(RFPShieldEnv):
-    step_with_hourly_model = True
+    def step(self, action, hourly_model):
+        obs, reward, terminated, truncated, info = super().step(action, hourly_model)
+        self.original_forecaster.t_init = self.time
+        self.__init__(self.rfp, self.original_forecaster, self.allow_spot_buy, self.inflexible, self.normalize_step, self.verbose, self.load_data)
+        self.time = info["time"]
+        self.forecaster = self.original_forecaster
+        from collections import deque
+        self.realized_prices    = deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
+        self.realized_ppa       = [deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size) for _ in range(self.observation_space["context"]["ppas"].shape[1])]
+        self.realized_emissions = deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
 
-    def _step(self, action, hourly_model):
-        """
-        Perform a step in the environment with the given action.
-        Args:
-            action np.array: The actions to take. shape:(decision_horizon, n_actions)
-        Returns:
-            tuple: A tuple containing the next state, reward, terminated flag, truncated flag, and additional info.
-        """
-        # Compute shielded actions and get correction penalty (0 if not needed).
-        
-        objective, truncated = hourly_model.get_objective()
+        # --- Reset state ---
+        self.storage_state = self.storage_state_space.low
+        self.contract_state = self.contract_state_space.low
 
-        # --- Update state ---
-        self.storage_state = np.asarray(list(hourly_model.decision_results.final_soc.values()))
-        self.contract_state = np.asarray(list(hourly_model.decision_results.final_contract_status.values()))
-
-        terminated = self.time + pd.Timedelta(self.decision_horizon, 'h') >= self.episode_end # Terminate episode after one year of operations
-        reward, info = self._get_reward_and_info(hourly_model, truncated, terminated)
-        
-        # We also save the current state in the info for possible flexible access.
-        # --- Update context ---
-        self.time += pd.Timedelta(self.decision_horizon, 'h')
-        info["time"] = self.time
-
-        self._set_context(terminated=terminated)
+        # --- Reset context ---
+        self._set_context(terminated)
 
         obs = self._get_obs()
-
-        if truncated or terminated:
-            info["episode_runtime"] = get_unix_time() - self.episode_unix_start
+        info = {"time": self.time, "end_time": self.episode_end}
+        truncated = False
 
         return obs, reward, terminated, truncated, info
 
-    def _normalized_step(self, normalized_action, hourly_model):
-        # Denormalize the action to the original action space
-        action = self.action_scaler.inverse_transform(normalized_action)
-        return self._step(action, hourly_model)
 
-    def step(self, action, hourly_model):
-        """
-        Perform a step in the environment with the given normalized action.
-        Args:
-            action (np.array): The action in the range [0, 1].
-        Returns:
-            tuple: A tuple containing the next state, reward, terminated flag, truncated flag, and additional info.
-        """
-        if self.normalize_step:
-            return self._normalized_step(action, hourly_model)
-        else:
-            return self._step(action, hourly_model)
-
-
-class RFPRecourseEnv(RFPEnv):
+class RFPRecourseEnv(RFPModelActionsEnv):
     balancing_market = True
     realization_memory_size = 36
     
@@ -736,6 +830,8 @@ class RFPRecourseEnv(RFPEnv):
                     c.append(t.minute/60) # If we want to go to sub-hourly operations.
                 if freq=='daily':
                     c.append(t.hour/24)
+                if freq=='weekly':
+                    c.append(t.hour/(24*7))
                 if freq=='monthly':
                     c.append(t.day/t.days_in_month)
                 if freq=='yearly':
@@ -760,4 +856,114 @@ class RFPRecourseEnv(RFPEnv):
         info["terminates_next"] = self.time + pd.Timedelta(self.decision_horizon, 'h') >= self.episode_end
         return obs, reward, terminated, truncated, info
 
+
+class RFPBackcastEnv(RFPModelActionsEnv):
+    def _step(self, action, hourly_model):
+        obs, reward, terminated, truncated, info = super()._step(action, hourly_model)
+        info["forecast_path"] = self.forecast_path
+        if self.forecast_paths is not None:
+            info.update({"forecast_paths": self.forecast_paths})
+        truncated = self.truncated
+        return obs, reward, terminated, truncated, info
+
+    def reset(self, *, seed: int | None = None, options = None):
+        """
+        Reset the environment to its initial state.
+        Returns:
+            tuple: The initial state of the environment, and additional info.
+        """
+        # Reset core and stochastic components of environment:
+        gym.Env.reset(self, seed=seed)
+
+        filename = "historical_data/clean_dataframes/backcasting_timeseries.csv"
+        self.time = pd.Timestamp('2017-01-01 00:00:00')
+        self.forecaster_type = "forecaster"
+        self.forecast_paths = None
+        if options is not None:
+            filename = options.get("historical_data_path", filename)
+            self.time = options.get("episode_start", self.time)
+            self.forecaster_type = options.get("forecaster_type", self.forecaster_type) # Options: ("forecaster", "prophet", "persistence")
+            if options.get("forecaster_types",None) is not None:
+                self.forecaster_types = options.get("forecaster_types") # Options: ("forecaster", "prophet", "persistence")
+                self.forecast_paths = [f"scenario_data/Historicals/{fc}/" for fc in self.forecaster_types]
+        self.historical_data = pd.read_csv(filename, index_col=0, parse_dates=True)
+        self.historical_data.index = self.historical_data.index.tz_localize(None)
+        self.episode_end = self.historical_data.index[-1]
+
+        self.forecast_path = f"scenario_data/Historicals/{self.forecaster_type}/"
+        
+        from collections import deque
+        self.realized_prices    = deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
+        self.realized_ppa       = [deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
+                                   for _ in range(self.observation_space["context"]["ppas"].shape[1])]
+        self.realized_emissions = deque(np.zeros(self.realization_memory_size), maxlen=self.realization_memory_size)
+
+        # --- Reset state ---
+        self.storage_state = self.storage_state_space.low
+        self.contract_state = self.contract_state_space.low
+
+        # --- Reset context ---
+        self.truncated = False
+        self._set_context()
+
+        obs = self._get_obs()
+        info = {"time": self.time, "forecast_path": self.forecast_path, "end_time": self.episode_end}
+        if self.forecast_paths is not None:
+            info.update({"forecast_paths": self.forecast_paths})
+        self.episode_unix_start = get_unix_time()
+
+        return obs, info
+
+    def _set_ppa_context(self):
+        # Realize VRE PPA availability for the next decision horizon (typically 24 hours)
+        hist_slice = self.historical_data.loc[self.time:self.time+pd.Timedelta(self.decision_horizon-1,'h')]
+        self.system_solar_realization, self.system_wind_realization = hist_slice['solar'].values, hist_slice['wind'].values
+
+        for ix, (name, ppa) in enumerate(self.rfp.get_ppas().items()):
+            if ppa.parameters.get("consumes") == 'wind':
+                cf = self.wind_mapper(self.system_wind_realization)
+            elif ppa.parameters.get("consumes") == 'solar':
+                cf = self.solar_mapper(self.system_solar_realization)
+            else:
+                cf = np.ones(len(self.system_solar_realization)) # Assumes full availability of non-variable PPAs.
+            self.realized_ppa[ix].extend(cf)
+        self.ppa_context = np.transpose(np.asarray(self.realized_ppa))
+
+    def _set_price_context(self):
+        # Realize prices - updates the forecaster object by including the new realizations.
+        try:
+            timestamp_str = self.time.strftime("%Y-%m-%d")
+            price_forecast = pd.read_csv(f"scenario_data/Historicals/{self.forecaster_type}/forecast_{timestamp_str}.csv", usecols=["price"], nrows=24)
+            self.price_context = price_forecast['price'].values
+        except FileNotFoundError:
+            self.truncated = True
+        hist_slice = self.historical_data.loc[self.time:self.time+pd.Timedelta(self.decision_horizon-1,'h')]
+        self.realized_prices.extend(hist_slice['price'].values)
+
+    def _set_emissions_context(self):
+        # This where we map from simulated wind, solar, and prices or we draw from pregenerated scenario file.
+        # hourly_index = pd.to_datetime(pd.date_range(self.time, self.time + pd.Timedelta(self.decision_horizon-1, 'hour'), freq='h'), utc=True)
+        # year_month_index = hourly_index.tz_localize(None).to_period('M')
+        # solar_capacities = year_month_index.map(self.forecaster.database.caps['solar'])
+        # wind_capacities = year_month_index.map(self.forecaster.database.caps['wind'])
+        # solar = self.system_solar_realization * solar_capacities
+        # wind = self.system_wind_realization * wind_capacities
+        # forecast_prices = self.price_context
+        # X_forecast = pd.DataFrame(data={"price":forecast_prices, "wind":wind, "solar":solar})
+        # forecast_emissions = self.emissions_model(X_forecast) / 1000 # Convert to unit tCO2/MWh.
+        real_emissions = self.historical_data.loc[self.time:self.time+pd.Timedelta(self.decision_horizon-1,'h'),"emissions"].values # Convert to unit tCO2/MWh.
+
+        self.realized_emissions.extend(real_emissions)
+        self.emissions_context = self.context_space["emissions"].low
+
+
+class RFPBackcastRecourseEnv(RFPBackcastEnv,RFPRecourseEnv):
+    def _step(self, action, hourly_model):
+        obs, reward, terminated, truncated, info = RFPModelActionsEnv._step(self, action, hourly_model)
+        info["forecast_path"] = self.forecast_path
+        if self.forecast_paths is not None:
+            info.update({"forecast_paths": self.forecast_paths})
+        info["terminates_next"] = self.time + pd.Timedelta(self.decision_horizon, 'h') >= self.episode_end
+        truncated = self.truncated
+        return obs, reward, terminated, truncated, info
 

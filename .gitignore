@@ -9,3 +9,7 @@ experiments/
 historical_data/AFRY
 create_scripts/OMIE_DA
 create_scripts/OMIE_ID
+time-series-analysis/
+evaluation_scripts/processed_results
+trajectory_plots/
+documentation/
