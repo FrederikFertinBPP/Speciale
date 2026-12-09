@@ -1,3 +1,5 @@
+import gc
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -34,6 +36,7 @@ class HierarchicalAgent(Agent):
         self.decision_horizon = self.env.decision_horizon
         self.planning_horizon = max(planning_horizon, self.decision_horizon)
         self.allow_spot_buy = self.env.allow_spot_buy
+        self.inflexible = self.env.inflexible
         self.enforce_rfnbo = self.env.enforce_rfnbo
 
         if hourly_model_class is not None:
@@ -60,6 +63,8 @@ class HierarchicalAgent(Agent):
                 a[t] = 1
             if frequency=='daily':
                 a[t] = int(time_stamp.hour == 23)
+            if frequency=='weekly':
+                a[t] = int(time_stamp.day_of_week == 6 and time_stamp.hour == 23)
             if frequency=='monthly':
                 a[t] = int(time_stamp.is_month_end and time_stamp.hour == 23)
             if frequency=='yearly':
@@ -96,6 +101,29 @@ class HierarchicalAgent(Agent):
         # Scenario dependent electricity price forecasts:
         electricity_price_forecast = {t: forecasts[0].iloc[t]['price'] for t in range(self.planning_horizon)}
         return forecasts, electricity_price_forecast
+
+    def _get_longterm_forecasts(self, info, time):
+        is_backcasting = bool(info.get("forecast_path", False))
+        if is_backcasting:
+            timestamp_str = time.strftime("%Y-%m-%d")
+            year_simulations = []
+            forecast_paths = info.get("forecast_paths", [info.get("forecast_path")])
+            for forecast_path in forecast_paths:
+                projection = pd.read_csv(forecast_path + f"long-term-sim_{timestamp_str}.csv", index_col=0)
+                projection.index = pd.to_datetime(projection.index)
+                year_simulations.append(projection.loc[projection.index<=info["end_time"]])
+        elif self.env.load_data:
+            # if n_sims > 5:
+            #     print("Only generated 5 simulations year ahead - setting number of sims to 5.")
+            n_sims = 5
+            timestamp_str = time.strftime("%Y%m%d")
+            # updated_timestamp_str = timestamp_str[:-2] + '01'
+            # hours_extra = (int(timestamp_str) - int(updated_timestamp_str))*24 # We have only generate for the start of each month. So we remove days which have already passed.
+            # year_simulations = [pd.read_csv(f"{self.env.scenario_path}year_sim_{updated_timestamp_str}_{ix}.csv").iloc[hours_extra:] for ix in range(n_sims)]
+            year_simulations = [pd.read_csv(f"{self.env.scenario_path}year_sim_{timestamp_str}_{ix}.csv") for ix in range(n_sims)]
+        else:
+            year_simulations = self.env.forecaster.simulate_year_ahead(start = time, n_sims=n_sims) # Creates a list of n_sims simulated year-ahead forecasts (pd.DataFrame with hourly index and 'price', 'wind', 'solar' columns)
+        return year_simulations
 
     def _construct_concrete_data(self, obs, time):
         """ Creates time, state, and steering signal of data object. """
@@ -186,10 +214,11 @@ class DeterministicHA(HierarchicalAgent):
         self.n_sims = n_sims
         self.isp_metric = isp_metric
 
-        self.electricity_consumption = {}
-        self.electricity_consumption['hydrogen'] = self.env.rfp.get_component('Electrolyzer').parameters.get('electricity_consumption', 1/50) # MWh/tH2
-        self.electricity_consumption['ammonia'] = self.electricity_consumption['hydrogen'] / self.env.rfp.get_component('Haber Bosch Plant').parameters.get('rate', 5.5) # MWh/tNH3
-        self.electricity_consumption['ammonia'] += self.env.rfp.get_component('Haber Bosch Plant').parameters.get('electricity_consumption', 1) # MWh/tNH3
+        # self.electricity_consumption = {}
+        # self.electricity_consumption['hydrogen'] = self.env.rfp.get_component('Electrolyzer').parameters.get('electricity_consumption', 1/50) # MWh/tH2
+        # self.electricity_consumption['ammonia'] = self.electricity_consumption['hydrogen'] / self.env.rfp.get_component('Haber Bosch Plant').parameters.get('rate', 5.5) # MWh/tNH3
+        # self.electricity_consumption['ammonia'] += self.env.rfp.get_component('Haber Bosch Plant').parameters.get('electricity_consumption', 1) # MWh/tNH3
+        self._get_marginal_electricity_consumptions()
 
         # Internal value of ammonia production for Ammonia1 contract.
         self.ammonia_spot_price = self.env.rfp.get_contract("AmmoniaSpot").parameters.get("price")
@@ -201,6 +230,7 @@ class DeterministicHA(HierarchicalAgent):
         # Internal value of hydrogen production for Hydrogen1 contract.
         self.hydrogen_hourly_target = self.env.rfp.get_contract('Hydrogen1').parameters.get('volume', 1) # tH2/h
         self.hydrogen_strike_price = self.env.rfp.get_contract('Hydrogen1').parameters.get('price', 2000) # €/tH2
+        self.max_production_threshold = 0.98 # Guardrail to ensure that tight contract targets are valued adequately including their penalty.
         
         self.logbook = {'ammonia_strike_price': [],
                         'ammonia_hourly_target': [],
@@ -223,9 +253,86 @@ class DeterministicHA(HierarchicalAgent):
             print("Could not recognize metric given. Returning mean.")
             return np.mean(array)
 
+    def _get_marginal_electricity_consumptions(self):
+        carriers = list(self.env.rfp.get_carriers().keys())
+        electricity_consumptions = {"grid_electricity" : 1.0}
+        min_productions = dict(zip(carriers,np.zeros(len(carriers))))
+        min_electrical_consumptions = 0
+        max_productions = dict(zip(carriers,np.zeros(len(carriers))))
+        max_electrical_consumptions = 0
+        min_production_fuel_energy = 0
+
+        conversion_units = list(self.env.rfp.get_links().keys())
+        x = 0
+        while len(electricity_consumptions.keys()) < len(carriers):
+            process = conversion_units[0]
+            link = self.env.rfp.get_component(process)
+            consumes = link.parameters.get("consumes")
+            exog_carrier = consumes not in carriers
+            if consumes in electricity_consumptions.keys() or (exog_carrier and 
+                "plant_electricity" in electricity_consumptions.keys()):
+                plant_electricity = 0
+                min_electrical_consumption = 0
+                max_electrical_consumption = 0
+                produces = link.parameters.get("produces")
+                max_production = link.parameters.get("capacity", 0)
+                min_load = link.parameters.get("min_load", 0)
+                min_production = min_load * max_production
+                if bool(link.parameters.get('efficiency_curve', 0)) and self.inflexible and "plant_electricity" in electricity_consumptions.keys():
+                    if process == "Electrolyzer":
+                        # Implement piecewise linear efficiency curve.
+                        data = pd.read_json("setup_files/" + link.parameters['efficiency_curve'], orient="index")
+                        slope = np.asarray(data.loc['a'].values[0])
+                        intercept = np.asarray(data.loc['b'].values[0])
+                        # Slope and intercept relate y = b * Capacity + a * x, where x is power (MW) and y is mass outflow (kg/h)
+                        max_electrical_consumption = max_production / (1 * slope[-1] + intercept[-1]) * 1000
+                        min_electrical_consumption = max_electrical_consumption * min_load
+                        min_production = (slope[0] * min_electrical_consumption + intercept[0] * max_electrical_consumption) / 1000
+                        marginal_consumption = (max_electrical_consumption - min_electrical_consumption) / (max_production - min_production)
+                    elif process == "Haber Bosch Plant":
+                        # Implement piecewise linear efficiency curve.
+                        data = pd.read_excel("setup_files/" + link.parameters['efficiency_curve'], sheet_name="Piecewise")
+                        data = data.dropna(how="all")
+                        slope = np.asarray(data['a'].values)
+                        intercept = np.asarray(data['b'].values)
+                        max_electrical_consumption = max_production * (intercept[-1] + 1 * slope[-1])
+                        min_electrical_consumption = max_production * (slope[0] * min_load + intercept[0])
+                        marginal_consumption = (max_electrical_consumption - min_electrical_consumption) / ((1-min_load) * max_production)
+                    else:
+                        raise KeyError("Unknown non-linear efficiency conversion unit.")
+                    plant_electricity = marginal_consumption * electricity_consumptions["plant_electricity"]
+                    min_production_fuel_energy += plant_electricity * min_production
+                    min_electrical_consumption *= electricity_consumptions["plant_electricity"]
+                    max_electrical_consumption *= electricity_consumptions["plant_electricity"]
+                else:
+                    marginal_consumption = link.parameters.get('electricity_consumption', 0)
+                    if marginal_consumption > 0:
+                        plant_electricity = marginal_consumption * electricity_consumptions["plant_electricity"]
+                        min_electrical_consumption = plant_electricity * min_production
+                        max_electrical_consumption = plant_electricity * max_production
+                rate = link.parameters.get('rate', 1)
+                resource_electricity = (0 if exog_carrier else electricity_consumptions[consumes] / rate)
+                electricity_consumptions[produces] = resource_electricity + plant_electricity
+                min_productions[produces] += min_production
+                max_productions[produces] += max_production
+                min_electrical_consumptions += min_electrical_consumption
+                max_electrical_consumptions += max_electrical_consumption
+            else:
+                conversion_units.append(process)
+            conversion_units = conversion_units[1:]
+            x += 1
+            if x>20:
+                raise StopIteration("Did not manage to estimate electricity consumption data - non-complete carrier conversion logic.")
+        self.electricity_consumption = electricity_consumptions
+        self.min_electrical_consumption = min_electrical_consumptions
+        self.max_electrical_consumption = max_electrical_consumptions
+        self.min_production = min_productions
+        self.max_production = max_productions
+        self.min_production_fuel_energy = min_production_fuel_energy
+
     def _get_forecast_available_power(self, simulation):
         simulation = simulation.copy()
-        gcp_cap = self.env.rfp.get_component('Grid Connection Point').parameters.get('capacity')
+        gcp_cap = self.env.rfp.get_component('Grid Connection Point').parameters.get('capacity') * self.electricity_consumption["plant_electricity"]
         if self.allow_spot_buy and not(self.enforce_rfnbo):
             # We always have our full GCP capacity available.
             simulation['available_power'] = gcp_cap
@@ -242,29 +349,19 @@ class DeterministicHA(HierarchicalAgent):
                     simulation['available_power'] += cap # Assumes full availability of non-variable PPAs.
             simulation['available_power'] = np.clip(simulation['available_power'], 0, gcp_cap)
             if self.enforce_rfnbo: # If the day-ahead price is below 20 €/MWh or 36% of the ETS price, then we can buy from the grid.
-                simulation["price"] < max(20, 0.36 )
+                clean_grid = simulation["price"] < max(20, 0.36*90)
+                simulation.loc[clean_grid, 'available_power'] = gcp_cap # We estimate 90 €/MWh for ETS price.
                 # If we enforce RFNBO, we can only use the renewable PPAs for ammonia production, and we assume that they are fully used for hydrogen production when hydrogen is produced.
-            # simulation['wind']            = self.env.wind_mapper(simulation['wind']) * self.env.wind_capacity
-            # simulation['solar']           = self.env.solar_mapper(simulation['solar']) * self.env.solar_capacity
-            # simulation['available_power'] = np.clip(simulation['wind'] + simulation['solar'] + self.env.get_baseload_ppa_power(),0,gcp_cap)
         hourly_need = 0
         for name, contract in self.env.rfp.get_contracts().items():
             is_spot_contract = bool(contract.parameters.get("spot_contract", 0))
             if is_spot_contract == False:
                 if contract.target_frequency == "hourly":
-                    hourly_need += contract.parameters.get('volume') * self.electricity_consumption[contract.parameters.get('resource')]
+                    hourly_need += contract.parameters.get('min_volume') * self.electricity_consumption[contract.parameters.get('resource')]
         simulation['hourly_contract_need'] = hourly_need
         simulation['available_power_for_ammonia'] = simulation['available_power'] - simulation['hourly_contract_need']
-        # simulation['shifted_available_power']     = simulation['available_power_for_ammonia']
-        # Create shifted availability profile to account for negatives in case of large constant hydrogen outflow.
-        # for ix in range(len(simulation)-1, 0, -1):
-        #     p = simulation.iloc[ix]['shifted_available_power']
-        #     if p<0: # Shift demand if there is not enough supply.
-        #         simulation.loc[simulation.index[ix], 'shifted_available_power'] = 0
-        #         simulation.loc[simulation.index[ix-1], 'shifted_available_power'] += p
-        # simulation.loc[simulation.index[0], 'shifted_available_power'] = np.max([simulation.iloc[0]['shifted_available_power'], 0])
-        hb_cap = self.env.rfp.get_component('Haber Bosch Plant').parameters.get('capacity', 50) * self.electricity_consumption['ammonia']
-        simulation['available_power_for_ammonia'] = np.clip(simulation['available_power_for_ammonia'], 0, hb_cap) # MWh NH3/hour
+        # hb_cap = self.env.rfp.get_component('Haber Bosch Plant').parameters.get('capacity', 50) * self.electricity_consumption['ammonia']
+        # simulation['available_power_for_ammonia'] = np.clip(simulation['available_power_for_ammonia'], 0, hb_cap) # MWh NH3/hour
         return simulation
 
     def _calculate_hourly_ammonia_target(self, obs, time, info):
@@ -301,7 +398,7 @@ class DeterministicHA(HierarchicalAgent):
         # Dependent on metric, return an estimate of optimal contracted volume: (Much higher variance than on strike price - decision of metric more important)
         return self._get_metric(opt_volumes, metric=metric)
 
-    def _estimate_strike_price_old(self, obs, time:pd.Timestamp, info:dict, n_sims=3, metric='mean'):
+    def _estimate_strike_price_very_old(self, obs, time:pd.Timestamp, info:dict, n_sims=3, metric='mean'):
         is_backcasting = bool(info.get("forecast_path", False))
         if is_backcasting:
             n_sims = 1
@@ -386,28 +483,194 @@ class DeterministicHA(HierarchicalAgent):
             sp = max(self.ammonia_spot_price, sp)
         return sp
 
-    def _estimate_strike_price(self, obs, time:pd.Timestamp, info:dict, n_sims=3, metric='mean'):
+    def _estimate_strike_price(self, obs, time:pd.Timestamp, info:dict, metric='mean'):
         try:
             # -------------------- Produce projections -------------------- #
-            is_backcasting = bool(info.get("forecast_path", False))
-            if is_backcasting:
-                n_sims = 1
-                timestamp_str = time.strftime("%Y-%m-%d")
-                projection = pd.read_csv(info["forecast_path"] + f"long-term-sim_{timestamp_str}.csv", index_col=0)
-                projection.index = pd.to_datetime(projection.index)
-                year_simulations = [projection.loc[projection.index<=info["end_time"]]]
-            elif self.env.load_data:
-                # if n_sims > 5:
-                #     print("Only generated 5 simulations year ahead - setting number of sims to 5.")
-                n_sims = 5
-                timestamp_str = time.strftime("%Y%m%d")
-                # updated_timestamp_str = timestamp_str[:-2] + '01'
-                # hours_extra = (int(timestamp_str) - int(updated_timestamp_str))*24 # We have only generate for the start of each month. So we remove days which have already passed.
-                # year_simulations = [pd.read_csv(f"{self.env.scenario_path}year_sim_{updated_timestamp_str}_{ix}.csv").iloc[hours_extra:] for ix in range(n_sims)]
-                year_simulations = [pd.read_csv(f"{self.env.scenario_path}year_sim_{timestamp_str}_{ix}.csv") for ix in range(n_sims)]
-            else:
-                year_simulations = self.env.forecaster.simulate_year_ahead(start = time, n_sims=n_sims) # Creates a list of n_sims simulated year-ahead forecasts (pd.DataFrame with hourly index and 'price', 'wind', 'solar' columns)
+            year_simulations = self._get_longterm_forecasts(info, time)
+            n_sims = len(year_simulations)
             
+            simulation_length = len(year_simulations[0])
+            hourly_index = pd.to_datetime(pd.date_range(start=time, end=time+pd.Timedelta(simulation_length-1, 'h'), freq='h'), utc=True)
+            freq_options = self.env.rfp.frequency_options
+
+            # -------------------- Get current status -------------------- #
+            allocated_contract_status = dict(zip(self.env.contract_names, obs['state']['contracts']))
+            storage_levels = dict(zip([storage.parameters.get("consumes")
+                                    for storage in self.env.rfp.get_storages().values()],
+                                    obs['state']['storages']))
+            stored_energy = sum(storage_levels[resource] * self.electricity_consumption[resource]
+                                    for resource in storage_levels.keys())
+
+            # -------------------- Calculate current shortfall -------------------- #
+            target_energy_standard  = dict(zip(freq_options, np.zeros(len(freq_options)))) # Power needed in MWh
+            target_energy_current = target_energy_standard.copy()
+            limits = ["min_volume", "max_volume"]
+            target_energy_standard_limits = {lim: target_energy_standard.copy() for lim in limits}
+            target_energy_current_limits = {lim: target_energy_standard.copy() for lim in limits}
+            for ix, name in enumerate(self.env.contract_names):
+                contract = self.env.rfp.get_contract(name)
+                target_frequency = contract.target_frequency
+                if target_frequency is not None:
+                    resource = contract.parameters.get("resource")
+                    target_volume = contract.parameters.get("volume")
+                    target_energy_standard[target_frequency] += target_volume * self.electricity_consumption[resource]
+                    target_energy_current[target_frequency] += max(0, target_volume-allocated_contract_status[name]) * self.electricity_consumption[resource]
+                    for lim in limits:
+                        _volume = contract.parameters.get(lim, target_volume)
+                        target_energy_standard_limits[lim][target_frequency] += _volume * self.electricity_consumption[resource]
+                        target_energy_current_limits[lim][target_frequency] += max(0, _volume-allocated_contract_status[name]) * self.electricity_consumption[resource]
+
+            deadline_ts = {freq: self._get_availability(freq, hourly_index)
+                        for freq in freq_options}
+            first_target = {freq: next((ix for ix, x in enumerate(availability) if x > 0), 1)
+                                    for freq, availability in deadline_ts.items()}
+            energy_to_allocate = {freq: target_energy_standard[freq]*deadline_ts[freq]
+                                for freq in freq_options}
+            energy_to_allocate_limits = {lim: {freq: target_energy_standard_limits[lim][freq]*deadline_ts[freq]
+                                for freq in freq_options} for lim in limits}
+            for freq in freq_options:
+                energy_to_allocate[freq][first_target[freq]] = target_energy_current[freq]
+                for lim in limits:
+                    energy_to_allocate_limits[lim][freq][first_target[freq]] = target_energy_current_limits[lim][freq]
+
+            # -------------------- Calculate internal strike price - based on above -------------------- #
+            strike_prices = np.zeros(n_sims)
+            strike_prices_hydrogen = np.zeros(n_sims)
+            deadline_timeindices = np.where((energy_to_allocate["daily"] > 0) | (energy_to_allocate["weekly"] > 0) | (energy_to_allocate["monthly"] > 0) | (energy_to_allocate["yearly"] > 0))[0]
+
+            year_simulations_appended = [self._get_forecast_available_power(simulation) for simulation in year_simulations]
+
+            for t_ix in deadline_timeindices:
+                if t_ix < self.planning_horizon:
+                    continue
+                
+                minload_production = self.min_production_fuel_energy * (t_ix + 1)
+                energy_needed = np.asarray(list(energy_to_allocate.values()))[1:,:(t_ix+1)].sum() # Excludes hourly contract energy need, which is subtracted from every hour instead.
+                hourly_energy_needed = np.asarray(list(energy_to_allocate.values()))[0,:(t_ix+1)].sum()
+                energy_needed_limits = {lim: np.asarray(list(energy_to_allocate_limits[lim].values()))[1:,:(t_ix+1)].sum() for lim in limits}
+                hourly_energy_needed_limits = {lim: np.asarray(list(energy_to_allocate_limits[lim].values()))[0,:(t_ix+1)].sum() for lim in limits}
+
+                missing_energy = max(0, energy_needed - stored_energy - minload_production)
+                missing_energy_limits = {lim: max(0, energy_needed_limits[lim] - stored_energy - minload_production) for lim in limits}
+                for sim_ix, simulation in enumerate(year_simulations_appended):
+                    sim_slice = simulation.iloc[:(t_ix+1)].copy()
+                    sim_slice['ap'] = sim_slice['available_power'] - np.asarray(list(energy_to_allocate.values()))[0,:(t_ix+1)] - self.min_electrical_consumption
+                    for lim in limits:
+                        sim_slice['ap_' + lim] = sim_slice['available_power'] - np.asarray(list(energy_to_allocate_limits[lim].values()))[0,:(t_ix+1)] - self.min_electrical_consumption
+                    _sorted = sim_slice.sort_values(by='price', ascending=True)
+                    
+                    # Now we can estimate the strike price of ammonia production:
+                    _sorted['cumulative_energy'] = np.cumsum(_sorted['ap'])
+                    strike_idx_hour = max(0, np.sum(_sorted['cumulative_energy'] <= missing_energy))
+
+                    if strike_idx_hour >= (t_ix+1)*self.max_production_threshold:
+                        # Guardrail: If 98% of the hours are needed, then we incentivise non-stop max production of ammonia.
+                        sp = self.ammonia_max_value / self.electricity_consumption['ammonia']
+                    else: # Otherwise we get a strike price estimate based on the marginal hour needed to produce the missing energy.
+                        sp = _sorted.iloc[strike_idx_hour]['price']
+
+                    if self.documentation:
+                        import seaborn as sns
+                        fig, axs = plt.subplots(1,2,figsize=(15,6),sharey=True)
+                        axs = axs.flatten()
+                        ax = axs[0]
+                        ax.plot(sim_slice.index, sim_slice['price'], label="Forecast Day-Ahead Prices", color="black", lw=1, alpha=0.7)
+                        ax.set_ylabel("€/MWh")
+                        ax.set_xlabel("Date")
+                        ax.legend(loc="upper left")
+                        ax.set_ylim(-10,500)
+                        # ax.grid(axis="y")
+                        ax.set_xlim(sim_slice.index[0], sim_slice.index[-1])
+                        ax.set_xticks(ax.get_xticks()[1::2])
+                        ax.set_xticklabels(["-".join(str(label.get_text()).split("-")[:2]) for label in ax.get_xticklabels()])
+                        sns.despine()
+                        ax = axs[1]
+                        ax.plot(_sorted['cumulative_energy'], _sorted['price'], label="Production-weighted\nPrice Duration Curve", color="black",lw=2)
+                        ax.axhline(sp, label=f"Internal Strike Price:\n{round(sp,2)} €/MWh", color="darkblue", lw=3, linestyle="dashed")
+                        ax.axvline(missing_energy, label="Remaining Contracted\nFuel Production", lw=3, color="darkgreen", linestyle="dashed")
+                        ax.set_xlabel("MWh")
+                        ax.legend()
+                        # ax.grid(axis="y")
+                        ax.set_xlim(0, max(_sorted['cumulative_energy'])*1.01)
+                        sns.despine()
+                        plt.tight_layout()
+                        plt.savefig("documentation/ISP.png",dpi=600)
+                        plt.show()
+
+                    sp_limits = {}
+                    for lim in limits:
+                        _sorted['cumulative_energy'] = np.cumsum(_sorted['ap_' + lim])
+                        strike_idx_hour_lim = max(0, np.sum(_sorted['cumulative_energy'] <= missing_energy_limits[lim]))
+                        if strike_idx_hour_lim >= (t_ix+1)*self.max_production_threshold:
+                            sp_limits[lim] = self.ammonia_max_value / self.electricity_consumption['ammonia']
+                        else: # Otherwise we get a strike price estimate based on the marginal hour needed to produce the missing energy.
+                            sp_limits[lim] = _sorted.iloc[strike_idx_hour_lim]['price']
+                    sp_clipped = np.clip(self.ammonia_contract_price / self.electricity_consumption['ammonia'], sp_limits['min_volume'], sp_limits['max_volume'])
+                    # The contract/deadline encouraging the highest ISP is the one we should be considering in order to meet all deadlines:
+                    strike_prices[sim_ix] = max(strike_prices[sim_ix], sp_clipped)
+                    
+                    # We can alternatively get an estimate of the strike price of the electrolyzer:
+                    _sorted['hourly_cumulative_energy'] = np.cumsum(_sorted['available_power'] - self.min_electrical_consumption)
+                    hourly_strike_idx = max(0,
+                                            np.sum(_sorted['hourly_cumulative_energy'] <= missing_energy + hourly_energy_needed
+                                                      ) - 1)
+                    hourly_sp = _sorted.iloc[hourly_strike_idx]['price']
+                    # strike_prices_hydrogen[sim_ix] = max(strike_prices_hydrogen[sim_ix], hourly_sp)
+
+                    hourly_strike_idx_hour_limits = {lim: max(0,
+                                                              np.sum(_sorted['cumulative_energy'] <= missing_energy_limits[lim] + hourly_energy_needed_limits[lim]
+                                                                     )) for lim in limits}
+                    hourly_sp_limits = {}
+                    for lim in limits:
+                        if hourly_strike_idx_hour_limits[lim] >= (t_ix+1)*self.max_production_threshold:
+                            hourly_sp_limits[lim] = self.ammonia_max_value / self.electricity_consumption['ammonia']
+                        else: # Otherwise we get a strike price estimate based on the marginal hour needed to produce the missing energy.
+                            hourly_sp_limits[lim] = _sorted.iloc[hourly_strike_idx_hour_limits[lim]]['price']
+                    hourly_sp_clipped = np.clip(self.ammonia_contract_price / self.electricity_consumption['ammonia'],
+                                                hourly_sp_limits['min_volume'], hourly_sp_limits['max_volume'])
+                    # The contract/deadline encouraging the highest ISP is the one we should be considering in order to meet all deadlines:
+                    strike_prices_hydrogen[sim_ix] = max(strike_prices_hydrogen[sim_ix], hourly_sp_clipped)
+
+            # -------------------- Calculate internal strike price - capped by storages -------------------- #
+            # Storage limitations represent an upper bound for value of production:
+            storage_capacities = dict(zip([storage.parameters.get("consumes")
+                                    for storage in self.env.rfp.get_storages().values()],
+                                    [storage.parameters.get("capacity")
+                                    for storage in self.env.rfp.get_storages().values()]))
+            storage_energy_capacity = sum(storage_capacities[resource] * self.electricity_consumption[resource]
+                                    for resource in storage_capacities.keys())
+            available_storage = storage_energy_capacity - stored_energy
+            t_ix = first_target["monthly"]
+            if len(deadline_timeindices) > 0:
+                t_ix = min(min(deadline_timeindices), t_ix) # Next ammonia shipment.
+            if t_ix >= self.planning_horizon:
+                for sim_ix, simulation in enumerate(year_simulations_appended):
+                    sim_slice = simulation.iloc[:(t_ix+1)]
+                    _sorted = sim_slice.sort_values(by='price', ascending=True)
+                    _sorted['cumulative_energy'] = np.cumsum(_sorted['available_power_for_ammonia'])
+                    n_hours = len(_sorted)
+                    strike_idx_hour = max(0, np.sum(_sorted['cumulative_energy'] <= available_storage)-1)
+                    if strike_idx_hour <= (t_ix+1)*0.5:
+                        sp = _sorted.iloc[strike_idx_hour]['price']
+                        strike_prices[sim_ix] = min(strike_prices[sim_ix], sp)
+
+            # -------------------- Convert, rationalize and save ISP -------------------- #
+            strike_prices_ammonia = strike_prices - strike_prices_hydrogen
+            # Dependent on metric, return an estimate of strike price:
+            isp = self._get_metric(strike_prices, metric=metric) * self.electricity_consumption['ammonia']
+            self.raw_isp = isp
+            isp = np.clip(isp, self.ammonia_spot_price, self.ammonia_max_value)
+        except FileNotFoundError:
+            print("Could not find simulation file for strike price estimation. Setting strike price to latest estimate.")
+            isp = self.ammonia_strike_price
+        return isp
+
+    def _estimate_strike_price_old(self, obs, time:pd.Timestamp, info:dict, metric='mean'):
+        try:
+            # -------------------- Produce projections -------------------- #
+            year_simulations = self._get_longterm_forecasts(info, time)
+            n_sims = len(year_simulations)
+
             simulation_length = len(year_simulations[0])
             hourly_index = pd.to_datetime(pd.date_range(start=time, end=time+pd.Timedelta(simulation_length-1, 'h'), freq='h'), utc=True)
             freq_options = self.env.rfp.frequency_options
@@ -454,9 +717,9 @@ class DeterministicHA(HierarchicalAgent):
 
             # --------------------  Estimate minimum load of plant which is forced consumption for all hours. -------------------- #
             min_hourly_loading = 0
-            if self.hourly_model.inflexible:
+            if self.inflexible:
                 for link, b in self.hourly_model.rfp.get_links().items():
-                    min_hourly_loading += b.parameters.get("min_load", 0) * b.parameters.get("electricity_consumption", 0)
+                    min_hourly_loading += b.parameters.get("min_load", 0) * b.parameters.get("electricity_consumption", 0) * b.parameters.get("capacity", 0)
 
             # -------------------- Calculate internal strike price - based on above -------------------- #
             strike_prices = np.zeros(n_sims)
@@ -472,6 +735,7 @@ class DeterministicHA(HierarchicalAgent):
                 hourly_energy_needed = np.asarray(list(energy_to_allocate.values()))[0,:(t_ix+1)].sum()
                 energy_needed_limits = {lim: np.asarray(list(energy_to_allocate_limits[lim].values()))[1:,:(t_ix+1)].sum() for lim in limits}
                 hourly_energy_needed_limits = {lim: np.asarray(list(energy_to_allocate_limits[lim].values()))[0,:(t_ix+1)].sum() for lim in limits}
+
                 missing_energy = max(0, energy_needed - stored_energy)
                 missing_energy_limits = {lim: max(0, energy_needed_limits[lim] - stored_energy) for lim in limits}
                 for sim_ix, simulation in enumerate(year_simulations_appended):
@@ -587,7 +851,7 @@ class DeterministicHA(HierarchicalAgent):
         elif self.guideline == 'production_value':
             if (is_backcasting and k % 7 == 0) ^ (not is_backcasting and time.day_of_week == 0):
                 # We do not expect dynamic changes in strike price throughout the year - updates weekly.
-                self.ammonia_strike_price = self._estimate_strike_price(obs=obs, time=time, info=info, n_sims=self.n_sims, metric=self.isp_metric)
+                self.ammonia_strike_price = self._estimate_strike_price(obs=obs, time=time, info=info, metric=self.isp_metric)
 
         actions = self._solve_hourly_decisions(obs=obs, time=time, info=info) # Day-ahead solving
 
@@ -905,7 +1169,7 @@ class RecourseAgent(StochasticHA):
         """ Hierarchical policy for the agent. We start by defining the guidelines for the hourly decisions. """
         time = info["time"]
         if time.day_of_week == 0 and self.guideline == 'production_value': # We do not expect big changes in strike price throughout the year - update two times a month.
-            self.ammonia_strike_price = self._estimate_strike_price(obs=obs, time=time, info=info, n_sims=self.n_sims, metric='mean')
+            self.ammonia_strike_price = self._estimate_strike_price(obs=obs, time=time, info=info, metric='mean')
         
         actions = self._solve_hourly_decisions(obs=obs, k=k, time=time, info=info) # Day-ahead solving
 
@@ -1007,7 +1271,7 @@ class StrikePriceBiddingAgent(RecourseAgent):
         """ Hierarchical policy for the agent. We start by defining the guidelines for the hourly decisions. """
         time = info["time"]
         if time.day_of_week == 0: # We do not expect big changes in strike price throughout the year - update two times a month.
-            self.ammonia_strike_price_list = self._estimate_strike_price(obs=obs, time=time, info=info, n_sims=self.n_sims, metric=None)
+            self.ammonia_strike_price_list = self._estimate_strike_price(obs=obs, time=time, info=info, metric=None)
             self.ammonia_strike_price = self._get_metric(self.ammonia_strike_price_list,metric='mean')
 
         actions = self._solve_hourly_decisions(obs=obs, k=k, time=time, info=info) # Day-ahead solving
@@ -1045,13 +1309,6 @@ class BiddingCurveAgent(RecourseAgent):
                          guideline=guideline, hourly_model_class=hourly_model_class,
                          n_scenarios=n_scenarios, solver=solver, documentation=documentation, **kwargs)
         
-        self.train_model = DecisionRuleModel(rfp = self.env.rfp, planning_horizon = self.decision_horizon, 
-                                               decision_horizon = self.decision_horizon, solver = solver,
-                                               allow_spot_buy = self.allow_spot_buy, guideline=guideline,
-                                               n_features=n_features+1, n_price_domains=n_price_domains, domain_prices=domain_prices,
-                                               **kwargs,)
-        self.train_model.initialize_model()
-        
         self.gcp_cap = self.env.rfp.get_component("Grid Connection Point").parameters.get("capacity") / self.env.rfp.get_component("Grid Connection Point").parameters.get("rate")
         self.ammonia_strike_price_list = None
         self.logbook['ammonia_strike_price_list'] = []
@@ -1067,14 +1324,34 @@ class BiddingCurveAgent(RecourseAgent):
         self.alpha = lambda steps: min(1,max(1/(steps/8760), 0.05))
         self.memory = None
         self.no_train = no_train
+        self.solver = solver
+
+        self._initialize_train_model()
+
+        if self.mode == "train":
+            self.hourly_model = self.train_model
+
+    def _initialize_train_model(self):
+        self.train_model = DecisionRuleModel(rfp = self.env.rfp, planning_horizon = self.decision_horizon, 
+                                               decision_horizon = self.decision_horizon, solver = self.solver,
+                                               allow_spot_buy = self.allow_spot_buy, guideline=None,
+                                               n_features=self.n_features+1, n_price_domains=self.n_price_domains, domain_prices=self.domain_prices,)
+        self.train_model.initialize_model()
+
+    def _get_longterm_forecasts(self, info, time):
+        if self.no_train:
+            return super()._get_longterm_forecasts(info, time)
+        else:
+            timestamp_str = time.strftime("%Y%m%d")
+            return [pd.read_csv(f"{self.env.scenario_path}year_sim_{timestamp_str}.csv")]
 
     def _get_feature_set(self, obs):
         price_forecast = obs["context"]["prices"]
         bias = np.ones(len(price_forecast))
-        ppa_power = np.sum(obs["context"]["ppas"] * self.env.ppa_context_space.high, axis=1)[-self.decision_horizon:]
+        ppa_power = np.sum(obs["context"]["ppas"] * np.max(self.env.ppa_context_space.high,axis=0), axis=1)[-self.decision_horizon:]
         feature_array = np.concatenate((np.asarray([bias]).T, np.asarray([price_forecast]).T, np.asarray([ppa_power]).T), axis=1)
         
-        real_prices = list(self.env.realized_prices)[-self.decision_horizon:]
+        real_prices = np.asarray(list(obs["context"].get("realized_prices",self.env.realized_prices)))[-self.decision_horizon:]
         if self.mode == "train":
             feature_array = np.concatenate((feature_array, np.asarray([real_prices]).T), axis=1)
             assert feature_array.shape[1] == self.train_model.n_features, "No match between constructed feature set and decided features for training"
@@ -1099,6 +1376,8 @@ class BiddingCurveAgent(RecourseAgent):
             self.min_seen_price = min(self.min_seen_price, np.min(real_prices))
         else:
             self.mode = "train"
+            self.decision_horizon = obs['context']["time"].shape[0]
+            self._initialize_train_model()
             self.steps += self.decision_horizon
             time = info_s["time"]
 
@@ -1261,15 +1540,19 @@ class BiddingCurveAgent(RecourseAgent):
     def pi(self, obs, k, info:dict):
         """ Hierarchical policy for the agent. We start by defining the guidelines for the hourly decisions. """
         time = info["time"]
-        if time.day_of_week == 0 and self.guideline == 'production_value': # We do not expect big changes in strike price throughout the year - update two times a month.
-            self.ammonia_strike_price_list = self._estimate_strike_price(obs=obs, time=time, info=info, n_sims=self.n_sims, metric=None)
-            self.ammonia_strike_price = self._get_metric(self.ammonia_strike_price_list,metric='mean')
-            if self.n_price_domains > 1:
-                self.domain_prices[0] = self.ammonia_strike_price / self.electricity_consumption["ammonia"]
-                if self.n_price_domains > 2:
-                    # Consider possible general idea.
-                    # But if it it to dependent on other stuff, then we for sure need to retrain the weights continuously.
-                    self.domain_prices[1] = 1.4 * self.ammonia_strike_price / self.electricity_consumption["ammonia"]
+        is_backcasting = bool(info.get("forecast_path", False))
+
+        if ((self.no_train and (is_backcasting and k % 7 == 0) ^ (not is_backcasting and time.day_of_week == 0))
+                or not self.no_train) and self.guideline == 'production_value': # We do not expect big changes in strike price throughout the year - update two times a month.
+                # self.ammonia_strike_price_list = self._estimate_strike_price(obs=obs, time=time, info=info, metric=None)
+                # self.ammonia_strike_price = self._get_metric(self.ammonia_strike_price_list, metric='mean')
+                self.ammonia_strike_price = self._estimate_strike_price(obs=obs, time=time, info=info, metric=self.isp_metric)
+                if self.n_price_domains > 1:
+                    self.domain_prices[0] = self.ammonia_strike_price / self.electricity_consumption["ammonia"]
+                    if self.n_price_domains > 2:
+                        # Consider possible general idea.
+                        # But if it it to dependent on other stuff, then we for sure need to retrain the weights continuously.
+                        self.domain_prices[1] = 1.4 * self.ammonia_strike_price / self.electricity_consumption["ammonia"]
         actions = self._solve_hourly_decisions(obs=obs, k=k, time=time, info=info) # Day-ahead solving
 
         self._update_logbook()
@@ -1332,27 +1615,8 @@ class AggregateFullHorizonAgent(HierarchicalAgent):
                         "average_cf_projection": [],}
     
     def _estimate_longterm_uncertainties(self, obs, time, info):
-        is_backcasting = bool(info.get("forecast_path", False))
-        if is_backcasting:
-            n_sims = 1
-            timestamp_str = time.strftime("%Y-%m-%d")                
-            projection = pd.read_csv(info["forecast_path"] + f"long-term-sim_{timestamp_str}.csv", index_col=0)
-            projection.index = pd.to_datetime(projection.index)
-            year_simulations = [projection.loc[projection.index<=info["end_time"]]]
-        elif self.env.load_data:
-            # if n_sims > 5:
-            #     print("Only generated 5 simulations year ahead - setting number of sims to 5.")
-            n_sims = 5
-            timestamp_str = time.strftime("%Y%m%d")
-            # Get timestamp_str of the start of the week, since we only have estimates every week:
-            # latest_projection_time = time - pd.Timedelta(time.day_of_week, unit="d")
-            # updated_timestamp_str = latest_projection_time.strftime("%Y%m%d")
-            # hours_extra = (int(timestamp_str) - int(updated_timestamp_str))*24 
-            # year_simulations = [pd.read_csv(f"{self.env.scenario_path}year_sim_{updated_timestamp_str}_{ix}.csv").iloc[hours_extra:] for ix in range(n_sims)]
-            year_simulations = [pd.read_csv(f"{self.env.scenario_path}year_sim_{timestamp_str}_{ix}.csv") for ix in range(n_sims)]
-        else:
-            n_sims = self.n_sims
-            year_simulations = self.env.forecaster.simulate_year_ahead(start = time, n_sims=n_sims) # Creates a list of n_sims simulated year-ahead forecasts (pd.DataFrame with hourly index and 'price', 'wind', 'solar' columns)
+        year_simulations = self._get_longterm_forecasts(info,time)
+        n_sims = len(year_simulations)
         ts = pd.date_range(start=time, periods=len(year_simulations[0]), freq='h', tz='UTC')
         # self.longterm_horizon = max(((self.env.episode_end - time).days + 1) * 24 - self.planning_horizon, 0)
         # ts = pd.to_datetime(year_simulations[0].index)
@@ -1459,8 +1723,8 @@ class RecedingHorizonAgent(HierarchicalAgent):
         self.cf_projection = None
         self.longterm_horizon = 0
         self.year_sim = None
-    
-    def _project_longterm_uncertainties(self, obs, k, time, info):
+
+    def _get_longterm_forecasts(self, info, time, k):
         is_backcasting = bool(info.get("forecast_path", False))
         if is_backcasting and k % 7 == 0:
             timestamp_str = time.strftime("%Y-%m-%d")
@@ -1481,6 +1745,9 @@ class RecedingHorizonAgent(HierarchicalAgent):
             self.year_sim = self.env.forecaster.simulate_year_ahead(start = time, n_sims=1)[0] # Creates a list of n_sims simulated year-ahead forecasts (pd.DataFrame with hourly index and 'price', 'wind', 'solar' columns)
         else:
             self.year_sim = self.year_sim.iloc[self.decision_horizon:]
+    
+    def _project_longterm_uncertainties(self, obs, k, time, info):
+        self._get_longterm_forecasts(info, time, k)
         
         longterm_horizon = max(len(self.year_sim) - self.planning_horizon, 0)
         price_projection = []

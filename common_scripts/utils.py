@@ -13,7 +13,7 @@ def set_plotting_style():
     import matplotlib.pyplot as plt
     import seaborn as sns
 
-    sns.set_theme("notebook", font_scale=1.5, style="darkgrid")
+    sns.set_theme("notebook", font_scale=1.5, style="ticks")
     sns.set_style({'font.family':'serif', 'font.serif':['Times New Roman']})
     plt.rcParams['font.size'] = 16
     # set legend fontsize to 14
@@ -124,13 +124,13 @@ def _get_dir_path(experiment_name):
     for exp in experiments: # Load only the most recent experiment
         file_list = tuple(exp.split('-'))
         if len(file_list) == 5:
-            name, _, runtime, _, t_stamp = file_list
+            name, _, t_stamp, _, runtime = file_list
         else:
             continue
         if name == experiment_name:
             if int(t_stamp) > t: # Just get the most recent experiment - should manually be changed if we want an older run.
                 t = int(t_stamp)
-                dir_path = folder + experiment_name + "-runtime-" + runtime + "-tstamp-" + t_stamp
+                dir_path = folder + experiment_name + "-tstamp-" + t_stamp + "-runtime-" + runtime
     return dir_path
 
 def load_trajectories(experiment_name, ):

@@ -9,6 +9,7 @@ from common_scripts.utils import load_trajectories, load_stats
 from common_scripts.RFP_initialization import create_rfp
 from model_scripts.hourly_models import HourlyDeterministicLPModel
 import matplotlib.pyplot as plt
+import seaborn as sns
 import numpy as np
 import pandas as pd
 from common_scripts.utils import set_plotting_style
@@ -53,6 +54,7 @@ def get_hindsight_solution(trajectory, stats, rfp, model_class=HourlyDeterminist
                         solver='gurobi',
                         allow_spot_buy=allow_spot_buy,
                         inflexible=inflexible,
+                        compute_duals=True,
                         )
     pfm.initialize_model()
 
@@ -141,7 +143,7 @@ def get_realization_summary(trajectory, stats, rfp, plot_emissions=False):
     grid_emission_factor = []
     for t in T:
         grid_emission_factor += list(trajectory.env_info[t]['electricity_emissions'])
-    grid_emission_factor = np.asarray(grid_emission_factor) * 1000
+    grid_emission_factor = np.asarray(grid_emission_factor)
 
     emissions_summary = {}
     emissions_summary["average"] = np.mean(grid_emission_factor)
@@ -205,19 +207,25 @@ def get_realization_summary(trajectory, stats, rfp, plot_emissions=False):
     print("Sold Power:", sell_profile.sum(), "MWh")
 
     if plot_emissions:
-        hourly_index = pd.to_datetime(pd.date_range(start=pd.Timestamp("20250101 000000"), end=pd.Timestamp("20251231 230000"), freq='h'))
+        from data_scripts.data_loader import get_fossil_prices
+        hourly_index = pd.to_datetime(pd.date_range(start=pd.Timestamp("20250101 000000"), end=pd.Timestamp("20251231 230000"), freq='h'), utc=True)
+        df_fossil = get_fossil_prices(hourly_index)
         hydrogen_production = np.asarray([(trajectory.env_info[t]['link_productions']['Electrolyzer']) for t in T]).reshape(-1) # tH2
         ammonia_production = np.asarray([(trajectory.env_info[t]['link_productions']['Haber Bosch Plant']) for t in T]).reshape(-1) # tNH3
         electricity_consumption = np.asarray([(trajectory.env_info[t]['link_productions']['Grid Connection Point']) for t in T]).reshape(-1) # tNH3
-        upstream_emissions = buy_profile*grid_emission_factor #tCO2/MWh * MWh = tCO2
-        abated_emissions = sell_profile*grid_emission_factor #tCO2
+        grid_emissions_rfnbo = grid_emission_factor.copy()
+        for t in range(len(grid_emission_factor)):
+            if max(df_fossil["ets"].iloc[t]*0.36,20) >= da_prices[t]:
+                grid_emissions_rfnbo[t] = 0
+        upstream_emissions = buy_profile*grid_emissions_rfnbo #tCO2/MWh * MWh = tCO2
+        # abated_emissions = sell_profile*grid_emission_factor #tCO2
         # fuel_production = (hydrogen_production * 120/3.6 + (18.6/3.6 - (120/3.6)/5.5) * ammonia_production) # t * MWh/t = MWh
         nh3_rate = rfp.get_component("Haber Bosch Plant").parameters["rate"]
         hydrogen4ammonia = sum(ammonia_production)/nh3_rate
         hydrogen4hydrogen1 = sum(hydrogen_production) - hydrogen4ammonia
-        fuel_production = hydrogen_production * (hydrogen4hydrogen1 * 120 + hydrogen4ammonia * 18.6 * nh3_rate) / sum(hydrogen_production) / 3.6
+        fuel_production = hydrogen_production * (hydrogen4hydrogen1 * 120 + hydrogen4ammonia * 18.6 * nh3_rate) / sum(hydrogen_production) * 1000 # t*GJ/t * 1000 = MJ
         # fuel_production = hydrogen_production * 120/3.6 
-        emissions_intensities = upstream_emissions / fuel_production * 10**6 / 3600 # tCO2 / MWh * t/g / (MWh / MJ) = gCO2/MJ
+        emissions_intensities = upstream_emissions / fuel_production * 10**6 # tCO2 / MJ * t/g / (MWh / MJ) = gCO2/MJ
         emissions_timeseries = pd.DataFrame(index=hourly_index,data={"Production [MWh]":fuel_production, "Emission Intensity [gCO2/MJ]": emissions_intensities})
         sorted_emissions = emissions_timeseries.sort_values(by="Emission Intensity [gCO2/MJ]")
         sorted_emissions["Cumulative Production [MWh]"] = sorted_emissions["Production [MWh]"].cumsum()
@@ -228,7 +236,7 @@ def get_realization_summary(trajectory, stats, rfp, plot_emissions=False):
         sorted_emissions_monthly = emissions_timeseries_monthly.sort_values(by="Emission Intensity [gCO2/MJ]")
         sorted_emissions_monthly["Cumulative Production [MWh]"] = sorted_emissions_monthly["Production [MWh]"].cumsum()
 
-        fig, ax = plt.subplots(figsize=(12,8))
+        fig, ax = plt.subplots(figsize=(9,6))
         plt.plot(sorted_emissions["Cumulative Production [MWh]"],
                 sorted_emissions["Emission Intensity [gCO2/MJ]"],
                 label="Hourly matched emissions intensity",
@@ -245,18 +253,22 @@ def get_realization_summary(trajectory, stats, rfp, plot_emissions=False):
                     label="Fossil fuel comparator",
                     color="black", lw=3)
         plt.xlim(0,max(sorted_emissions["Cumulative Production [MWh]"])*1.005)
-        plt.ylim(-0.5)
+        plt.ylim(-0.5,100)
         plt.xlabel("Fuel produced [MWh]")
         plt.ylabel("Emissions Intensity [gCO2/MJ]")
         plt.legend(loc="center left")
+        plt.title("Fixed CNS")
+        sns.despine()
         plt.tight_layout()
-        plt.savefig("documentation/emissions_timing.png")
+        plt.savefig("documentation/rfnbo_postprocessing/emissions_timing.png")
         plt.close()
+        print("RFNBO compliant fuel - Hourly matching: ", round(100*(1-sum(emissions_intensities>94*0.3)/len(emissions_intensities)),2),"%")
+        print("RFNBO compliant fuel - Monthly matching: ", round(100*(1-sum(intensities>94*0.3)/len(intensities)),2),"%")
 
     return (spot_summary, capture_price_summary, emissions_summary, ppa_capacity_factor, contract_revenues, contract_penalties,
             ppa_cost, el_revenue, contracted_revenue, contract_penalty,
             revenue_exposure, cost_exposure, short_exposure, long_exposure, balancing_exposure,
-            emissions_summary["fuel_emissions_intensity"], realized_total_revenue, hydrogen_produced, grid_emission_factor)
+            emissions_summary["fuel_emissions_intensity"], realized_total_revenue, hydrogen_produced, grid_emission_factor, ammonia_produced)
 
 def print_trajectory_summary(trajectory, stats, rfp, model_class = HourlyDeterministicLPModel, opt_model=None, plot_emissions=False):
     normalized = stats.get("normalized",False)
@@ -266,7 +278,7 @@ def print_trajectory_summary(trajectory, stats, rfp, model_class = HourlyDetermi
     (spot_summary, capture_price_summary, emissions_summary, ppa_capacity_factor, contract_revenues, contract_penalties,
             ppa_cost, el_revenue, contracted_revenue, contract_penalty,
             revenue_exposure, cost_exposure, short_exposure, long_exposure, balancing_exposure,
-            emissions_intensity, realized_total_revenue, hydrogen_produced, grid_emission_factor) = get_realization_summary(trajectory=trajectory, stats=stats, rfp=rfp, plot_emissions=plot_emissions)
+            emissions_intensity, realized_total_revenue, hydrogen_produced, grid_emission_factor, ammonia_produced) = get_realization_summary(trajectory=trajectory, stats=stats, rfp=rfp, plot_emissions=plot_emissions)
 
     #%% Electricity revenue summary
     if opt_model is None:
@@ -346,7 +358,23 @@ def print_trajectory_summary(trajectory, stats, rfp, model_class = HourlyDetermi
                         "Hydrogen Produced [tH2]": hydrogen_produced, "Episode Runtime [s]": runtime,
                         "Scope 2 Emissions Optimal [tCO2/MWh]": opt_emissions_intensity
                         }
-
+    opt_fuel_produced_gj = opt_ammonia_produced * 18.6 + (opt_hydrogen_produced -
+                                                   opt_ammonia_produced/rfp.get_component("Haber Bosch Plant").parameters.get("rate")) * 120 # GJ
+    opt_fuel_produced_mwh = opt_fuel_produced_gj / 3.6
+    fuel_produced_gj = ammonia_produced * 18.6 + (hydrogen_produced -
+                                                   ammonia_produced/rfp.get_component("Haber Bosch Plant").parameters.get("rate")) * 120 # GJ
+    fuel_produced_mwh = fuel_produced_gj / 3.6
+    capex_annualized = 34683787.67
+    opt_costs = tot_ppa_costs - opt_el_revenue + capex_annualized
+    realized_costs = tot_ppa_costs - el_revenue + capex_annualized
+    lcof_opt_mwh = opt_costs / opt_fuel_produced_mwh
+    lcof_opt_gj = opt_costs / opt_fuel_produced_gj
+    lcof_real_mwh = realized_costs / fuel_produced_mwh
+    lcof_real_gj = realized_costs / fuel_produced_gj
+    print("Opt. LCOF:", lcof_opt_mwh,   " €/MWh")
+    print("Real LCOF:", lcof_real_mwh,  " €/MWh")
+    print("Opt. LCOF:", lcof_opt_gj,    " €/GJ")
+    print("Real LCOF:", lcof_real_gj,   " €/GJ")
     return opt_model, trajectory_summary, emissions_summary, capture_price_summary, ppa_capacity_factor
 
 

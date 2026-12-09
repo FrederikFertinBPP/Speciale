@@ -9,7 +9,9 @@ import numpy as np
 from scipy.optimize import fsolve
 import matplotlib.pyplot as plt 
 from scipy.optimize import minimize
-
+import seaborn as sns
+from common_scripts.utils import set_plotting_style
+set_plotting_style()
 ################# Constant parameters ################# 
 F = 96485.3 # Faraday constant [sA/mol]
 M_h2 = 2.0159e-3 # Molar mass of hydrogen [kg/mol]
@@ -251,117 +253,155 @@ def plot_el_curves(El, config_dict):
     i_min = find_i_from_p(np.array([El["P_min"]*El["El_cap"]]),AA,T_op)
     i_min_max = np.linspace(i_min, i_max, num=500)
     p_min_max = P_stack(i_min_max, T_op, Pr, AA)
-    
-    
+
     # Nonlinar production curve
-    fig_prod=plt.figure()
+    fig_prod=plt.figure(figsize=(10,6))
     #fig_prod=plt.gcf().number
     plt.title('Hydrogen production')
-    plt.xlabel('Power [MW]')
-    plt.ylabel('Hydrogen [kg/h]')
-    plt.plot(p_min_max, h_prod(i_min_max, T_op, Pr, AA), label='Nonlinear', color = black)
+    plt.xlabel('Power [%]')
+    plt.ylabel('Hydrogen [kg/MWh]')
+    plt.plot(p_min_max*100, h_prod(i_min_max, T_op, Pr, AA), label='Nonlinear', color = black)
     plt.legend()
     plt.grid()
-    plt.xlim([El["P_min"]*El["El_cap"], El["El_cap"]])
+    # plt.xlim([El["P_min"]*El["El_cap"], El["El_cap"]])
+    plt.xlim(0,100)
+    plt.ylim(0)
+    sns.despine()
     
     # Nonlinar eficiency
-    fig_eff=plt.figure()
+    fig_eff=plt.figure(figsize=(10,6))
     #fig_eff=plt.gcf().number
     plt.title('Efficiency curve' )
     plt.xlabel('Power [MW]')
     plt.ylabel('Efficiency [kg/MWh]')
-    plt.plot(p_min_max, eta(i_min_max, T_op, Pr, AA),label='Nonlinear', color = black)
+    plt.plot(p_min_max, eta(i_min_max, T_op, Pr, AA), label='Nonlinear', color = black)
     plt.legend()
     plt.grid()
-    plt.xlim([El["P_min"]*El["El_cap"], El["El_cap"]])
+    # plt.xlim([El["P_min"]*El["El_cap"], El["El_cap"]])
+    plt.xlim(0,1)
+    sns.despine()
+
+    # Nonlinar eficiency
+    fig_rho=plt.figure(figsize=(10,6))
+    #fig_eff=plt.gcf().number
+    plt.title('Efficiency curve' )
+    plt.xlabel('Power [%]')
+    plt.ylabel('Efficiency [MWh/t]')
+    plt.plot(p_min_max*100, 1000/eta(i_min_max, T_op, Pr, AA), label='Nonlinear', color = black)
+    plt.legend()
+    plt.grid()
+    # plt.xlim([El["P_min"]*El["El_cap"], El["El_cap"]])
+    plt.xlim(0,100)
+    sns.despine()
+
+    p_val = El['p_val'] # new p_val vector with only relevant points 
+    N_pw  = len(p_val) # Number of discretization points
+    N_s   = N_pw - 1 # Number of regions
     
     if config_dict["eff_type"]== 1:   #HYP-MIL
-        N_pw=len(El["p_val"]) # Number of piecewise discretization points
-        N_s = N_pw - 1 # Number of discretization segments
-
         # Approximated hydorgen production
+        plt.figure(fig_prod)
         for jj in range(0, N_s):
             x=np.concatenate((np.array([El["p_val"][jj]]),np.array([El["p_val"][jj+1]])))
             # Plot hydrogen production in each segment
-            plt.figure(fig_prod)
-            plt.plot(x, (El["b"][jj]+El["a"][jj]*x), ":.", color='red', linewidth=2, label='Piecewise linearization', markersize=10)  
-        plt.legend(['Nonlinear curve', 'Approximated curve'])
+            plt.plot(x*100, (El["b"][jj]+El["a"][jj]*x), ":.", color='red', linewidth=2, label='Piecewise linearization', markersize=10)  
+
         # Approximated efficiency curve
+        plt.figure(fig_eff)
         for jj in range(0, N_s):
             p_vec=np.linspace(El["p_val"][jj],El["p_val"][jj+1])
-            plt.figure(fig_eff)
             plt.plot(p_vec, (El["a"][jj]+El["b"][jj]/(p_vec)), color='red', linewidth=2, label='Piecewise linearization', linestyle='--', dashes=(1, 1)) 
-        plt.legend(['Nonlinear curve', 'Approximated curve'])
-        plt.show()
-        
-    if config_dict["eff_type"]==2: #HYP_L  
-        N_pw=len(El["p_val"]) # Number of piecewise discretization points
-        N_s = N_pw - 1 # Number of discretization segments
 
+        plt.figure(fig_rho)
+        for jj in range(0, N_s):
+            p_vec=np.linspace(El["p_val"][jj],El["p_val"][jj+1])
+            plt.plot(p_vec*100, 1000/(El["a"][jj]+El["b"][jj]/(p_vec)), color='red', linewidth=2, label='Piecewise linearization', linestyle='--', dashes=(1, 1)) 
+        
+    if config_dict["eff_type"]==2: #HYP_L
         # Approximated hydorgen production
+        plt.figure(fig_prod)
         for jj in range(0, N_s):
             x=np.concatenate((np.array([El["P_min"]*El["El_cap"]]),np.array([El["El_cap"]])))
             # Plot hydrogen production in each segment
-            plt.figure(fig_prod)
-            plt.plot(x, (El["b"][jj]+El["a"][jj]*x), color='red', linewidth=1, label='Approximated curve', markersize=10)  
-            plt.scatter(El['p_val'][jj], (El["b"][jj]+El["a"][jj]*El['p_val'][jj]), c= 'black') 
+            plt.plot(x*100, (El["b"][jj]+El["a"][jj]*x), color='red', linewidth=1, label='Approximated curve', markersize=10)  
+            plt.scatter(El['p_val'][jj]*100, (El["b"][jj]+El["a"][jj]*El['p_val'][jj]), c= 'black') 
 
-        plt.legend(['Nonlinear curve', 'Approximated curve'])
         # Approximated efficiency curve
+        plt.figure(fig_eff)
         for jj in range(0, N_s):
             p_vec=np.linspace(El["p_val"][jj],El["p_val"][jj+1])
             p_vec=np.linspace(El["P_min"]*El["El_cap"],El["El_cap"])
-            plt.figure(fig_eff)
             plt.plot(p_vec, (El["a"][jj]+El["b"][jj]/(p_vec)), color='red', linewidth=1, label='Approximated curve', linestyle='--', dashes=(1, 1)) 
-        plt.legend(['Nonlinear curve', 'Approximated curve'])
-        plt.show()
+
+        # Approximated efficiency curve
+        plt.figure(fig_rho)
+        for jj in range(0, N_s):
+            p_vec=np.linspace(El["p_val"][jj],El["p_val"][jj+1])
+            p_vec=np.linspace(El["P_min"]*El["El_cap"],El["El_cap"])
+            plt.plot(p_vec*100, 1000/(El["a"][jj]+El["b"][jj]/(p_vec)), color='red', linewidth=1, label='Approximated curve', linestyle='--', dashes=(1, 1)) 
     
     if config_dict["eff_type"]== 3: #HYP-SOC
-            
         p_val = np.concatenate((El["p_val"][:1], [El["p_val"][-1]])) # new p_val vector with only relevant points 
         N_pw=len(p_val) # Number of discretization points
         N_s = N_pw - 1 # Number of regions
 
         # Approximated hydorgen production
+        plt.figure(fig_prod)
         for jj in range(0, N_s):
             p_vec=np.linspace(p_val[jj],p_val[jj+1])
-            plt.figure(fig_prod)
-            plt.plot(p_vec, (El["D_0"]+El["D_1"]*p_vec+El["D_2"]*p_vec**2),":", color='blue', linewidth=2, label='Quadratic', markersize=10)    
-        plt.legend()
+            plt.plot(p_vec*100, (El["D_0"]+El["D_1"]*p_vec+El["D_2"]*p_vec**2),":", color='blue', linewidth=2, label='Quadratic', markersize=10)    
         # Approximated efficiency curve
+        plt.figure(fig_eff)
         for jj in range(0, N_s):
-
             p_vec=np.linspace(p_val[jj],p_val[jj+1])
-            plt.figure(fig_eff)
             plt.plot(p_vec, (El["D_0"]/p_vec+El["D_1"]+El["D_2"]*p_vec),":", color='blue', linewidth=2, label='Quadratic', markersize=10)
-        plt.legend()
-        plt.show()
+        plt.figure(fig_rho)
+        for jj in range(0, N_s):
+            p_vec=np.linspace(p_val[jj],p_val[jj+1])
+            plt.plot(p_vec*100, 1000/(El["D_0"]/p_vec+El["D_1"]+El["D_2"]*p_vec),":", color='blue', linewidth=2, label='Quadratic', markersize=10)
         
     if config_dict["eff_type"]== 4: # HYP-MISOC
-   
-        p_val = El['p_val'] # new p_val vector with only relevant points 
-        N_pw=len(p_val) # Number of discretization points
-        N_s = N_pw - 1 # Number of regions
-
         # Approximated hydorgen production
+        plt.figure(fig_prod)
         for jj in range(0, N_s):
             p_vec=np.linspace(p_val[jj],p_val[jj+1])
-            plt.figure(fig_prod)
             if jj == 0:
-                plt.plot(p_vec, (El["D_0"]+El["D_1"]*p_vec+El["D_2"]*p_vec**2),":", color='red', linewidth=2, label='Left', markersize=10)  
+                plt.plot(p_vec*100, (El["D_0"]+El["D_1"]*p_vec+El["D_2"]*p_vec**2),":", color='red', linewidth=2, label='Left', markersize=10)  
             else:
-                plt.plot(p_vec, (El["E_0"]+El["E_1"]*p_vec+El["E_2"]*p_vec**2),":", color='blue', linewidth=2, label='Right', markersize=10)      
-        plt.legend()
+                plt.plot(p_vec*100, (El["E_0"]+El["E_1"]*p_vec+El["E_2"]*p_vec**2),":", color='blue', linewidth=2, label='Right', markersize=10)      
         # Approximated efficiency curve
+        plt.figure(fig_eff)
         for jj in range(0, N_s):
             p_vec=np.linspace(p_val[jj],p_val[jj+1])
-            plt.figure(fig_eff)
             if jj == 0:
                 plt.plot(p_vec, (El["D_0"]/p_vec+El["D_1"]+El["D_2"]*p_vec),":", color='red', linewidth=2, label='Left', markersize=10)
             else:
                 plt.plot(p_vec, (El["E_0"]/p_vec+El["E_1"]+El["E_2"]*p_vec),":", color='blue', linewidth=2, label='Right', markersize=10)
-        plt.legend()
-        plt.show()
+        plt.figure(fig_eff)
+        for jj in range(0, N_s):
+            p_vec=np.linspace(p_val[jj],p_val[jj+1])
+            if jj == 0:
+                plt.plot(p_vec*100, 1000/(El["D_0"]/p_vec+El["D_1"]+El["D_2"]*p_vec),":", color='red', linewidth=2, label='Left', markersize=10)
+            else:
+                plt.plot(p_vec*100, 1000/(El["E_0"]/p_vec+El["E_1"]+El["E_2"]*p_vec),":", color='blue', linewidth=2, label='Right', markersize=10)
+
+    plt.figure(fig_prod)
+    plt.legend(['Nonlinear curve', 'Approximated curve'])
+    plt.tight_layout()
+    plt.title("")
+    plt.savefig("documentation/nonlinear_electrolyzer_production.pdf",dpi=600)
+
+    plt.figure(fig_eff)
+    plt.legend(['Nonlinear curve', 'Approximated curve'])
+    plt.tight_layout()
+
+    plt.figure(fig_rho)
+    plt.legend(['Non-linear curve', 'Approximated curve'])
+    plt.title("")
+    plt.ylabel(r"$\rho$ [MWh/t]")
+    plt.tight_layout()
+    plt.savefig("documentation/nonlinear_electrolyzer.pdf",dpi=600)
+    plt.show()
     return 
             
 

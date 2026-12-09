@@ -26,7 +26,7 @@ class HourlyDeterministicLPModel:
         guideline_options and frequency_options: Good and clear as is.
     """
 
-    frequency_options = ("hourly", "daily", "monthly", "yearly", "planning_horizon", None)
+    frequency_options = ("hourly", "daily", "weekly", "monthly", "yearly", "planning_horizon", None)
     guideline_options = ("production_value", "hourly_target", None)
 
     def __init__(self,
@@ -224,7 +224,7 @@ class HourlyDeterministicLPModel:
                     data = data.dropna(how="all")
                     slope = np.asarray(data['a'].values)
                     intercept = np.asarray(data['b'].values)
-                    b.max_electrical_consumption = b.capacity * (intercept[-1] + slope[-1])
+                    b.max_electricity_consumption = b.capacity * (intercept[-1] + slope[-1])
                     def ec_rule(m, t, segment):
                         return b.elec_cons[t] >= slope[segment] * b.out_flow[t] + intercept[segment] * b.capacity
                 b.segments = pyo.RangeSet(0, len(slope)-1)
@@ -272,7 +272,7 @@ class HourlyDeterministicLPModel:
                 b.min_volume    = contract.parameters.get("min_volume", b.volume)
                 b.max_volume    = contract.parameters.get("max_volume", b.volume)
                 """ Physical flow of product to contract: """ 
-                b.shipment = pyo.Var(self.model.T, domain=pyo.NonNegativeReals, bounds=(0, min(b.volume, b.offtaker_capacity)))
+                b.shipment = pyo.Var(self.model.T, domain=pyo.NonNegativeReals, bounds=(0, min(b.max_volume, b.offtaker_capacity)))
                 if b.is_spot_contract == False:
                     # Bookkeeping of contract status and whether obligations are met.
                     b.contract_status = pyo.Var(self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.max_volume))
@@ -303,6 +303,7 @@ class HourlyDeterministicLPModel:
         else:
             dt_t = inst.T_datetime[t].value
         is_day_end = (dt_t.hour == 23)
+        is_week_end = dt_t.day_of_week == 6
         is_month_end = dt_t.is_month_end
         if isinstance(is_month_end, list) or (is_month_end and dt_t.month == 1):
             if isinstance(is_month_end, list):
@@ -310,15 +311,16 @@ class HourlyDeterministicLPModel:
         is_year_end = dt_t.is_year_end
         if isinstance(is_year_end, list):
             is_year_end = is_year_end[0]
-        return is_day_end, is_month_end, is_year_end
+        return is_day_end, is_week_end, is_month_end, is_year_end
     
     def _is_target_time(self, inst, b:pyo.Block, t:int):
         """ Helper method to determine whether it is deadline time for contracts. """
         assert (b.target_frequency in self.frequency_options), f"{b.target_frequency} for {b._name} is not in options.\nOptions are {self.frequency_options}."
-        is_day_end, is_month_end, is_year_end = self._get_datetime_infos(inst, t)
+        is_day_end, is_week_end, is_month_end, is_year_end = self._get_datetime_infos(inst, t)
         is_planning_end = (t == (self.planning_horizon - 1))
         return bool((b.target_frequency == 'hourly') or                                  # If we have an hourly contract.
                     (b.target_frequency == 'daily'   and is_day_end) or                  # If we have a daily contract and it is end-of-day (EOD).
+                    (b.target_frequency == 'weekly'  and is_week_end and is_day_end) or
                     (b.target_frequency == 'monthly' and is_month_end and is_day_end) or # If we have a monthly contract and it is end-of-month and EOD.
                     (b.target_frequency == 'yearly'  and is_year_end and is_day_end) or  # If we have a yearly contract and it is end-of-year and EOD.
                     (b.target_frequency == 'planning_horizon' and is_planning_end))      # If we are constraining the problem on the planning horizon.
@@ -326,15 +328,17 @@ class HourlyDeterministicLPModel:
     def _is_shipment_time(self, inst, b:pyo.Block, t:int):
         """ Helper method to determine whether it is shipment time for contracts. """
         assert (b.shipment_frequency in self.frequency_options), f"{b.shipment_frequency} for {b._name} is not in options.\nOptions are {self.frequency_options}."
-        is_day_end, is_month_end, is_year_end = self._get_datetime_infos(inst, t)
+        is_day_end, is_week_end, is_month_end, is_year_end = self._get_datetime_infos(inst, t)
         return bool((b.shipment_frequency == 'hourly') or                                   # If we have an hourly shipment.
                     (b.shipment_frequency == 'daily'   and is_day_end) or                   # If we have a daily shipment and it is end-of-day (EOD).
+                    (b.shipment_frequency == 'weekly'  and is_week_end and is_day_end) or
                     (b.shipment_frequency == 'monthly' and is_month_end and is_day_end) or  # If we have a monthly shipment and it is end-of-month and EOD.
                     (b.shipment_frequency == 'yearly'  and is_year_end and is_day_end))     # If we have a yearly shipment and it is end-of-year and EOD.
 
     def _build_concrete_instance(self, data=None, already_instantiated=False):
         if not already_instantiated:
             self.inst = self.model.create_instance(data=data)
+        self.inst.allBlocks = {**self.inst.carrierBlocks, **self.inst.storageBlocks, **self.inst.ppaBlocks, **self.inst.dayaheadBlocks, **self.inst.linkBlocks, **self.inst.offtakerBlocks, **self.inst.contractBlocks}
         self.updated_constraints = []
 
         """ If we are guiding the model with planning targets for contracts, this logic should be added to the contractBlocks """
@@ -451,13 +455,22 @@ class HourlyDeterministicLPModel:
                     return b.contract_status[t] == prev_status + b.shipment[t] # Otherwise we increment by shipment size.
         self.inst.status_constraint = pyo.Constraint(self.inst.contracts, self.inst.T, rule=contract_status_rule)
 
+        # def contract_shortfall_rule(inst, cont, t): # At contract delivery time, calculate shortfall.
+        #     b = inst.contractBlocks[cont]
+        #     if b.is_spot_contract:
+        #         return pyo.Constraint.Skip
+        #     else:
+        #         if self._is_target_time(inst, b, t):
+        #             return b.contract_shortfall[t] - b.contract_slack[t] == b.min_volume - b.contract_status[t] # At contract deadline we can have non-zero contract_shortfall.
+        #         else:
+        #             return b.contract_shortfall[t] + b.contract_slack[t] == 0 # Otherwise there cannot be any shortfall.
         def contract_shortfall_rule(inst, cont, t): # At contract delivery time, calculate shortfall.
             b = inst.contractBlocks[cont]
             if b.is_spot_contract:
                 return pyo.Constraint.Skip
             else:
                 if self._is_target_time(inst, b, t):
-                    return b.contract_shortfall[t] - b.contract_slack[t] == b.min_volume - b.contract_status[t] # At contract deadline we can have non-zero contract_shortfall.
+                    return b.volume == b.contract_status[t] # At contract deadline we can have non-zero contract_shortfall.
                 else:
                     return b.contract_shortfall[t] + b.contract_slack[t] == 0 # Otherwise there cannot be any shortfall.
         self.inst.shortfall_constraint = pyo.Constraint(self.inst.contracts, self.inst.T, rule=contract_shortfall_rule)
@@ -517,23 +530,23 @@ class HourlyDeterministicLPModel:
         """ Maximize profits """
         return revenue - costs
 
-    def _set_objective(self):        
+    def _set_objective(self):
         def production_value_rule(inst):
             # First remove considered revenue from shipments.
-            value_stream = -sum(b.shipment[t] * b.price for name, b in inst.contractBlocks.items() for t in inst.T if b.carrier_in == "ammonia")
+            value_stream = -sum(b.shipment[t] * b.price for name, b in inst.contractBlocks.items() for t in inst.T if (b.carrier_in == "ammonia" and not b.is_spot_contract))
 
-            ammonia_shipment_schedule = [self._is_shipment_time(inst, b, t) for name, b in inst.contractBlocks.items() if (b.carrier_in == "ammonia" and not b.is_spot_contract) for t in inst.T]
-            shipment_times = [t+1 for t, is_shipment in enumerate(ammonia_shipment_schedule) if is_shipment]
-            if len(shipment_times) > 0:
-                valorized_by_shipment = [1] * max(shipment_times) + [0] * (len(ammonia_shipment_schedule) - max(shipment_times))
-            else:
-                valorized_by_shipment = [0] * len(ammonia_shipment_schedule)
-            if pyo.value(inst.spot_shipment) == 1:
-                valorized_by_shipment[0] = 1 # If we have a spot shipment, then we consider the production in the first hour to be valorized by the shipment.
-            value_stream += sum(sum(inst.linkBlocks[link].out_flow[t] * inst.production_value[link] * (1 - valorized_by_shipment[t]) 
-                                   for link in inst.links) + 
-                                   sum(b.shipment[t] * inst.shipment_value[name] * valorized_by_shipment[t] 
-                                       for name, b in inst.contractBlocks.items() if b.carrier_in == "ammonia")
+            # ammonia_shipment_schedule = [self._is_shipment_time(inst, b, t) for name, b in inst.contractBlocks.items() if (b.carrier_in == "ammonia" and not b.is_spot_contract) for t in inst.T]
+            # shipment_times = [t+1 for t, is_shipment in enumerate(ammonia_shipment_schedule) if is_shipment]
+            # if len(shipment_times) > 0:
+                # valorized_by_shipment = [1] * max(shipment_times) + [0] * (len(ammonia_shipment_schedule) - max(shipment_times))
+            # else:
+                # valorized_by_shipment = [0] * len(ammonia_shipment_schedule)
+            # if pyo.value(inst.spot_shipment) == 1:
+                # valorized_by_shipment[0] = 1 # If we have a spot shipment, then we consider the production in the first hour to be valorized by the shipment.
+            value_stream += sum(sum(inst.linkBlocks[link].out_flow[t] * inst.production_value[link] # * (1 - valorized_by_shipment[t]) 
+                                   for link in inst.links)
+                                #    sum(b.shipment[t] * inst.shipment_value[name] * valorized_by_shipment[t] 
+                                    #    for name, b in inst.contractBlocks.items() if b.carrier_in == "ammonia")
                                    for t in inst.T)
             
             # production_value = sum(inst.linkBlocks[link].out_flow[t] * inst.production_value[link] for link in inst.links for t in inst.T)
@@ -552,7 +565,7 @@ class HourlyDeterministicLPModel:
         def objective_rule(inst):
             obj = self._cashflow_rule(inst)
             # Penalize storage ever so slightly - relates to opportunity cost of missing future storage space
-            obj -= sum(b.soc[t]*0.01/b.capacity for name, b in self.inst.storageBlocks.items() for t in self.inst.T)
+            obj -= sum(b.soc[t]*0.01/b.capacity for name, b in inst.storageBlocks.items() for t in inst.T)
             if self.guideline == 'production_value':
                 obj += production_value_rule(inst)
             if self.objective_logic == 'value_maximization':
@@ -625,6 +638,8 @@ class HourlyDeterministicLPModel:
                                           for _, b in self.inst.contractBlocks.items() if b.is_spot_contract == False}
             res_object.contract_penalty = {b._name : np.asarray([pyo.value(b.contract_shortfall[t]) * pyo.value(b.penalty) for t in t_slice])
                                            for _, b in self.inst.contractBlocks.items() if b.is_spot_contract == False}
+            if (sum(res_object.contract_penalty.values()) > 1).any():
+                pass
             
             # Objective values for the time slices:
             res_object.cash_flow       = sum(res_object.delivered_revenue.values()) - res_object.exp_el_revenue - sum(res_object.contract_penalty.values())
@@ -638,8 +653,8 @@ class HourlyDeterministicLPModel:
 
     def get_objective(self):
         if hasattr(self, 'solve_message') == False:
-            Warning("Model has not been solved yet, no objective to return.")
-            return 0, True
+            print(Warning("Model has not been solved yet, no objective to return."))
+            return 0, True # Truncate episode
         else:
             status = self.solve_message['Solver'][0]['Termination condition']
             if status == TerminationCondition.optimal:
@@ -650,6 +665,11 @@ class HourlyDeterministicLPModel:
     def get_actions(self):
         """ Only the decisions made within the decision horizon are non-recourse. """
         if self.status == TerminationCondition.optimal:
+            planned_nh3_production = self.inst.init_soc["Ammonia Storage"].value + \
+                                    sum(np.asarray([pyo.value(self.inst.linkBlocks['Haber Bosch Plant'].out_flow[t]) for t in self.inst.T])) + \
+                                    self.inst.init_contract_status["Ammonia1"].value
+            if planned_nh3_production < 100000 - 1:
+                pass
             self.decision_results.electricity_purchase = [pyo.value(self.inst.dayaheadBlocks['ElectricitySpot'].out_flow[t]) for t in self.inst.T_r]
             self.decision_results.hydrogen_production  = [pyo.value(self.inst.linkBlocks['Electrolyzer'].out_flow[t])         for t in self.inst.T_r]
             self.decision_results.ammonia_production   = [pyo.value(self.inst.linkBlocks['Haber Bosch Plant'].out_flow[t])    for t in self.inst.T_r]
@@ -874,29 +894,29 @@ class AggregativeModel(HourlyDeterministicLPModel):
         for lin in self.inst.links:
             link = self.rfp.get_component(lin)
             b = self.inst.linkBlocks[lin]
-            b.in_flow[aggr_ix].bounds = (b.min_load * b.in_capacity * LH, b.in_capacity * LH)
-            b.out_flow[aggr_ix].bounds = (b.min_load * b.capacity * LH, b.capacity * LH)
+            b.in_flow[aggr_ix].bounds = (self.inflexible * b.min_load * b.in_capacity * LH, b.in_capacity * LH)
+            b.out_flow[aggr_ix].bounds = (self.inflexible * b.min_load * b.capacity * LH, b.capacity * LH)
             if b.ec > 0:
                 b.elec_cons[aggr_ix].setub(b.capacity * b.ec * LH)
             if pyo.value(LH) == 0 and self.inflexible and bool(link.parameters.get('efficiency_curve', 0)):
                 # Remove efficiency curve constraint:
-                for seg in self.inst.linkBlocks["Electrolyzer"].segments:
+                for seg in b.segments:
                     b.ec_constraints[aggr_ix, seg].deactivate()
         for offtaker in self.inst.offtakers:
             b = self.inst.offtakerBlocks[offtaker]
             OA = self.inst.offtaker_availabilities[offtaker]
-            b.in_flow[aggr_ix].setub(b.capacity * OA)
+            b.stor_cap = sum(b_stor.capacity for stor, b_stor in self.inst.storageBlocks.items() if b_stor.carrier_in == b.carrier_in)
+            b.in_flow[aggr_ix].setub(min(b.capacity, b.stor_cap) * OA)
             if b.ec > 0:
                 b.elec_cons[aggr_ix].setub(b.capacity * b.ec * OA)
         for contract in self.inst.contracts:
             b = self.inst.contractBlocks[contract]
-            OA = self.inst.offtaker_availabilities[b.offtaker]
             CD = self.inst.contract_deadlines[contract]
-            b.shipment[aggr_ix].setub(min(b.volume * pyo.value(CD), b.offtaker_capacity * pyo.value(OA)))
+            b.shipment[aggr_ix].setub(min(b.max_volume * pyo.value(CD), self.inst.offtakerBlocks[b.offtaker].in_flow[aggr_ix].ub))
             if b.is_spot_contract == False:
-                b.contract_status[aggr_ix].setub(b.volume * CD)
-                b.contract_shortfall[aggr_ix].setub(b.volume * CD)
-                b.contract_slack[aggr_ix].setub(b.volume * CD)
+                b.contract_status[aggr_ix].setub(b.max_volume * CD)
+                b.contract_shortfall[aggr_ix].setub(b.min_volume * CD)
+                b.contract_slack[aggr_ix].setub(b.max_volume * CD)
 
         def ppa_procurement_rule(inst, ppa, t): # Constrain supply flows from PPAs.
             b = inst.ppaBlocks[ppa]
@@ -965,7 +985,7 @@ class AggregativeModel(HourlyDeterministicLPModel):
             if b.is_spot_contract:
                 return pyo.Constraint.Skip
             else:
-                vol = b.volume
+                vol = b.min_volume
                 CD = inst.contract_deadlines[cont]
                 if t == aggr_ix:
                     vol = vol * CD
@@ -981,10 +1001,10 @@ class AggregativeModel(HourlyDeterministicLPModel):
         self.updated_constraints += ["ppa_procurement_constraint", "soc_constraint", "status_constraint", "shipment_constraint", "shortfall_constraint"]
 
     def _cashflow_rule(self, inst):
-        aggr_ix = self.planning_horizon - 1
+        aggr_ix = self.planning_horizon - 1 # * discount(t)
         discount = lambda t: (1-0.01 * (t==aggr_ix)) # Discount factor for the aggregate time step, to avoid overvaluing it compared to the hourly time steps.
         """ Revenues of the RFP (contract payments happen when shipments happen) """
-        revenue = sum(b.shipment[t] * b.price * discount(t) for name, b in inst.contractBlocks.items() for t in inst.T)
+        revenue = sum(b.shipment[t] * b.price for name, b in inst.contractBlocks.items() for t in inst.T)
 
         """ Costs of the RFP (PPA costs not included as they are exogenously fixed) """
         costs = self._get_electricity_objective_cost(inst)
@@ -1173,8 +1193,6 @@ class DecisionRuleModel(HourlyRecourseModel):
         self.model.feature_hours = pyo.RangeSet(0, self.n_rules - 1)
         self.model.price_domains = pyo.RangeSet(0, self.n_price_domains - 1)
         self.model.feature_data  = pyo.Param(self.model.features, self.model.T, within=pyo.Reals, default=0, mutable=True)
-        self.model.cleared_power = pyo.Param(self.model.T, within=pyo.Reals, default=0, mutable=True)
-        self.model.fixed_da      = pyo.Param(self.model.T, within=pyo.Binary, default=0, mutable=True) # Whether we should fix the DA decision to cleared_power parameter.
         self.model.domain_prices = pyo.Param(self.model.price_domains, within=pyo.Reals, default=4000, mutable=True)
 
         if hasattr(self.model, 'dayaheadBlocks'):
@@ -1295,11 +1313,18 @@ class StochasticRecourseModel(HourlyRecourseModel):
 
         # Mutable model parameters:
         self.model.T_datetime   = pyo.Param(self.model.T, within=pyo.Any, initialize=pd.date_range(start=0, end=self.planning_horizon - 1, freq='h'), mutable=True)
-        self.model.init_soc           = pyo.Param(self.model.storages, within=pyo.NonNegativeReals, default=0, mutable=True)
-        self.model.supplier_cf        = pyo.Param(self.model.ppas, self.model.S, self.model.T, within=pyo.NonNegativeReals, default=1, mutable=True)
-        self.model.init_contract_status         = pyo.Param(self.model.contracts, within=pyo.NonNegativeReals, default=0, mutable=True)
-        self.model.electricity_price            = pyo.Param(self.model.S, self.model.T, within=pyo.Reals, default=50, mutable=True)
-        self.model.prev_link_setpoints          = pyo.Param(self.model.links, within=pyo.NonNegativeReals, default=0.5, mutable=True)
+
+        self.model.init_contract_status = pyo.Param(self.model.contracts, within=pyo.NonNegativeReals, default=0, mutable=True)
+        self.model.init_soc             = pyo.Param(self.model.storages, within=pyo.NonNegativeReals, default=0, mutable=True)
+        self.model.prev_link_setpoints  = pyo.Param(self.model.links, within=pyo.NonNegativeReals, default=0.5, mutable=True)
+
+        self.model.supplier_cf              = pyo.Param(self.model.ppas, self.model.S, self.model.T, within=pyo.NonNegativeReals, default=1, mutable=True)
+        self.model.electricity_price        = pyo.Param(self.model.S, self.model.T, within=pyo.Reals, default=50, mutable=True)
+        self.model.grid_emissions_intensity = pyo.Param(self.model.S, self.model.T, within=pyo.NonNegativeReals, default=0, mutable=True)
+        self.model.ets_price                = pyo.Param(self.model.S, self.model.T, within=pyo.Reals, default=0, mutable=True)
+
+        # If extra spot deal shipment is needed:
+        self.model.spot_shipment = pyo.Param(within=pyo.Binary, default=0, mutable=True)
 
         self.model.cleared_power = pyo.Param(self.model.T, within=pyo.Reals, default=0, mutable=True)
         self.model.fixed_da = pyo.Param(self.model.T, within=pyo.Binary, default=0, mutable=True) # Whether we should fix the DA decision to cleared_power parameter.
@@ -1307,6 +1332,7 @@ class StochasticRecourseModel(HourlyRecourseModel):
         # Guideline related mutable parameters:
         if self.guideline == "production_value": # Specified value of outflow of links.
             self.model.production_value = pyo.Param(self.model.links, within=pyo.Reals, default=0, mutable=True)
+            self.model.shipment_value = pyo.Param(self.model.contracts, within=pyo.Reals, default=0, mutable=True)
             self.steering_variables[self.guideline] = {key:0 for key in self.rfp.get_links().keys()}
         elif self.guideline == "hourly_target": # Hourly target for ammonia production.
             self.model.hourly_target = pyo.Param(within=pyo.NonNegativeReals, default=0, mutable=True)
@@ -1334,6 +1360,7 @@ class StochasticRecourseModel(HourlyRecourseModel):
             b.ec            = storage.parameters.get("electricity_consumption", 0) # Electricity consumption rate
             b.carrier_in    = str(storage.parameters["consumes"])
             b.carrier_out   = str(storage.parameters["produces"])
+            b.rates         = {"in": storage.parameters.get("rate", 1), "out": storage.parameters.get("out_rate", 1)}
 
             b.soc       = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.capacity))
             b.in_flow   = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.capacity))
@@ -1412,6 +1439,15 @@ class StochasticRecourseModel(HourlyRecourseModel):
             def conversion_rule(m, s, t):
                 return b.out_flow[s,t] == b.rate * b.in_flow[s,t]
             b.conversion_constraint = pyo.Constraint(self.model.S, self.model.T, rule=conversion_rule)
+
+            b.reversible    = bool(link.parameters.get('reversible', False))
+            if b.reversible:
+                b.reverse_in_flow  = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(b.min_load*b.capacity, b.capacity))
+                b.reverse_out_flow = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(b.min_load*b.in_capacity, b.in_capacity))
+                def reverse_conversion_rule(m, s, t):
+                    return b.reverse_in_flow[s, t] == b.rate * b.reverse_out_flow[s, t]
+                b.reverse_conversion_constraint = pyo.Constraint(self.model.S, self.model.T, rule=reverse_conversion_rule)
+
             if self.inflexible and bool(link.parameters.get('efficiency_curve', 0)):
                 ec_rule = lambda m, s, t, segment: pyo.Constraint.Skip
                 b.max_electricity_consumption = None
@@ -1431,7 +1467,7 @@ class StochasticRecourseModel(HourlyRecourseModel):
                     data = data.dropna(how="all")
                     slope = np.asarray(data['a'].values)
                     intercept = np.asarray(data['b'].values)
-                    b.max_electrical_consumption = b.capacity * (intercept[-1] + slope[-1])
+                    b.max_electricity_consumption = b.capacity * (intercept[-1] + slope[-1])
                     def ec_rule(m, s, t, segment):
                         return b.elec_cons[s, t] >= slope[segment] * b.out_flow[s, t] + intercept[segment] * b.capacity
                 b.segments = pyo.RangeSet(0, len(slope)-1)
@@ -1474,7 +1510,6 @@ class StochasticRecourseModel(HourlyRecourseModel):
             contract        = self.rfp.get_contract(cont)
             b._name         = cont
             b.carrier_in    = contract.parameters.get("resource")
-            b.volume        = contract.parameters.get("volume")
             b.price         = contract.parameters.get("price")
             b.penalty       = contract.parameters.get("penalty")
             b.offtaker      = contract.offtaker
@@ -1483,26 +1518,45 @@ class StochasticRecourseModel(HourlyRecourseModel):
             b.target_frequency      = contract.parameters.get("target_frequency", None)
             b.shipment_frequency    = contract.parameters.get("shipment_frequency", None)
 
-            """ Physical flow of product to contract: """ 
-            b.shipment = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, min(b.volume, b.offtaker_capacity)))
-            if b.is_spot_contract == False:
-                # Bookkeeping of contract status and whether obligations are met.
-                b.contract_status = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.volume))
-                b.contract_shortfall = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.volume))
-                b.contract_slack = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.volume)) # Slack variable. Excess shipments are not awarded.
-            if self.model_type == "non_recourse flows":
-                b.main_shipment = pyo.Var(self.model.T_fix_recourse, domain=pyo.NonNegativeReals, bounds=(0, min(b.volume, b.offtaker_capacity)))
-                def main_shipment_rule(m, s, t):
-                    return b.main_shipment[t] == b.shipment[s,t]
-                b.main_shipment_constraint = pyo.Constraint(self.model.S, self.model.T_fix_recourse, rule=main_shipment_rule)
+            if not self.documentation:
+                b.volume        = contract.parameters.get("volume")
+                b.min_volume    = contract.parameters.get("min_volume", b.volume)
+                b.max_volume    = contract.parameters.get("max_volume", b.volume)
+                """ Physical flow of product to contract: """
+                b.shipment = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, min(b.max_volume, b.offtaker_capacity)))
+                if b.is_spot_contract == False:
+                    # Bookkeeping of contract status and whether obligations are met.
+                    b.contract_status = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.max_volume))
+                    b.contract_shortfall = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.max_volume))
+                    b.contract_slack = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.max_volume)) # Slack variable. Excess shipments are not awarded.
+                if self.model_type == "non_recourse flows":
+                    b.main_shipment = pyo.Var(self.model.T_fix_recourse, domain=pyo.NonNegativeReals, bounds=(0, min(b.max_volume, b.offtaker_capacity)))
+                    def main_shipment_rule(m, s, t):
+                        return b.main_shipment[t] == b.shipment[s,t]
+                    b.main_shipment_constraint = pyo.Constraint(self.model.S, self.model.T_fix_recourse, rule=main_shipment_rule)
+            else: # Not compatible with min and max volume contracts.
+                vol = contract.parameters.get("volume", 0)
+                b.volume = pyo.Var(domain=pyo.Reals)
+                b.min_volume    = contract.parameters.get("min_volume", vol)
+                b.max_volume    = contract.parameters.get("max_volume", vol)
+                b.volume_constraint = pyo.Constraint(expr= b.volume == vol)
+                """ Physical flow of product to contract: """ 
+                b.shipment = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals, bounds=(0, b.offtaker_capacity))
+                b.shipment_volume_constraint = pyo.Constraint(self.model.S, self.model.T, rule=lambda m, s, t: b.shipment[s,t] <= b.volume)
+                if b.is_spot_contract == False:
+                    # Bookkeeping of contract status and whether obligations are met.
+                    b.contract_status = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals)
+                    b.contract_shortfall = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals)
+                    b.contract_slack = pyo.Var(self.model.S, self.model.T, domain=pyo.NonNegativeReals) # Slack variable. Excess shipments are not awarded.
+                    b.contract_status_bounds = pyo.Constraint(self.model.S, self.model.T, rule=lambda m, s, t: b.contract_status[s,t] <= b.volume)
+                    b.contract_shortfall_bounds = pyo.Constraint(self.model.S, self.model.T, rule=lambda m, s, t: b.contract_shortfall[s,t] <= b.volume)
+                    b.contract_slack_bounds = pyo.Constraint(self.model.S, self.model.T, rule=lambda m, s, t: b.contract_slack[s,t] <= b.volume)
         self.model.contractBlocks = pyo.Block(self.model.contracts, rule=contractBlock_rule)
-
-        self.model.allBlocks = {**self.model.linkBlocks, **self.model.storageBlocks, **self.model.ppaBlocks,
-                                **self.model.dayaheadBlocks, **self.model.carrierBlocks, **self.model.contractBlocks,
-                                **self.model.offtakerBlocks}
     
-    def _build_concrete_instance(self, data=None):
-        self.inst = self.model.create_instance(data=data)
+    def _build_concrete_instance(self, data=None, already_instantiated=False):
+        if not already_instantiated:
+            self.inst = self.model.create_instance(data=data)
+        self.inst.allBlocks = {**self.inst.carrierBlocks, **self.inst.storageBlocks, **self.inst.ppaBlocks, **self.inst.dayaheadBlocks, **self.inst.linkBlocks, **self.inst.offtakerBlocks, **self.inst.contractBlocks}
         self.updated_constraints = []
 
         """ If we are guiding the model with planning targets for contracts, this logic should be added to the contractBlocks """
@@ -1512,36 +1566,39 @@ class StochasticRecourseModel(HourlyRecourseModel):
             self.inst.hourly_target_constraint = pyo.Constraint(self.inst.S, self.inst.T, rule=hourly_target_rule)
             self.updated_constraints += ['hourly_target_constraint']
 
+        if self.enforce_rfnbo:
+            def rfnbo_hourly_rule(inst, da, s, t):
+                b = inst.dayaheadBlocks[da]
+                ets_price = pyo.value(self.inst.ets_price[s, t])
+                el_price = pyo.value(self.inst.electricity_price[s, t])
+                if el_price > max(20, 0.36 * ets_price):
+                    return b.out_flow[s, t] <= 0
+                else:
+                    return pyo.Constraint.Skip
+            self.inst.rfnbo_hourly_constraint = pyo.Constraint(self.inst.dayaheads, self.inst.S, self.inst.T, rule=rfnbo_hourly_rule)
+
         """ Rules that define the physical reality of the renewable fuel plant. """
         def carrier_balance_rule(inst, carr, s, t): # Ensure balance equations of plant energy carriers.
             b = inst.carrierBlocks[carr]
             for name, comp in self.rfp.get_components().items():
                 if comp.parameters.get("produces") == b.type:
-                    if comp.is_link or comp.is_storage or comp.is_ppa or comp.is_dayahead:
+                    if comp.is_storage or comp.is_ppa or comp.is_dayahead or comp.is_link:
                         b._in[s,t].append(inst.allBlocks[name].out_flow[s,t])
-                    if comp.is_link:
-                        b._in[s,t].append(inst.linkBlocks[name].out_flow[s,t])
-                    elif comp.is_storage:
-                        b._in[s,t].append(inst.storageBlocks[name].out_flow[s,t])
-                    elif comp.is_ppa:
-                        b._in[s,t].append(inst.ppaBlocks[name].out_flow[s,t])
-                    elif comp.is_dayahead:
-                        b._in[s,t].append(inst.dayaheadBlocks[name].out_flow[s,t])
+                        if comp.is_link:
+                            ll = inst.linkBlocks[name]
+                            if ll.reversible:
+                                b._in[s,t].append(-ll.reverse_out_flow[s,t])
                 if comp.parameters.get("consumes") == b.type:
-                    if comp.is_link:
-                        b._out[s,t].append(inst.linkBlocks[name].in_flow[s,t])
-                    elif comp.is_storage:
-                        b._out[s,t].append(inst.storageBlocks[name].in_flow[s,t])
-                    elif comp.is_offtaker:
-                        b._out[s,t].append(inst.offtakerBlocks[name].in_flow[s,t])
+                    if comp.is_storage or comp.is_offtaker or comp.is_link:
+                        b._out[s,t].append(inst.allBlocks[name].in_flow[s,t])
+                        if comp.is_link:
+                            ll = inst.linkBlocks[name]
+                            if ll.reversible:
+                                b._out[s,t].append(-ll.reverse_in_flow[s,t])
                 if b.type == "plant_electricity":
                     if comp.parameters.get("electricity_consumption", 0) > 0:
-                        if comp.is_link:
-                            b._out[s,t].append(inst.linkBlocks[name].elec_cons[s,t]) # Using a link can consume electricity.
-                        elif comp.is_storage:
-                            b._out[s,t].append(inst.storageBlocks[name].elec_cons[s,t]) # Charging a storage can consume electricity.
-                        elif comp.is_offtaker:
-                            b._out[s,t].append(inst.offtakerBlocks[name].elec_cons[s,t]) # Using an offtaker can consume electricity.
+                        if comp.is_link or comp.is_storage or comp.is_offtaker:
+                            b._out[s,t].append(inst.allBlocks[name].elec_cons[s,t]) # Using a link can consume electricity.
             return sum(b._in[s,t]) == sum(b._out[s,t]) # Carrier balance arcs
         self.inst.carrier_balance_constraint = pyo.Constraint(self.inst.carriers, self.inst.S, self.inst.T, rule=carrier_balance_rule)
 
@@ -1553,9 +1610,9 @@ class StochasticRecourseModel(HourlyRecourseModel):
         def soc_rule(inst, stor, s, t): # Define intertemporal SOC logic
             b = inst.storageBlocks[stor]
             if t == 0: # The initial SOC is externally given.
-                return b.soc[s,0] == inst.init_soc[stor] + b.in_flow[s,0] - b.out_flow[s,0]
+                return b.soc[s,t] == inst.init_soc[stor] + b.in_flow[s,t] * b.rates["in"] - b.out_flow[s,t] / b.rates["out"]
             else:
-                return b.soc[s,t] == b.soc[s,t-1] + b.in_flow[s,t] - b.out_flow[s,t]
+                return b.soc[s,t] == b.soc[s,t-1] + b.in_flow[s,t] * b.rates["in"] - b.out_flow[s,t] / b.rates["out"]
         self.inst.soc_constraint = pyo.Constraint(self.inst.storages, self.inst.S, self.inst.T, rule=soc_rule)
 
         def offtake_rule(inst, offt, s, t): # Ensure that offtake is matched to sale flows and that offtake stream does not violate capacity.
@@ -1586,7 +1643,7 @@ class StochasticRecourseModel(HourlyRecourseModel):
         """ Rules that keeps track of delivery to contracts. """
         def contract_shipment_rule(inst, cont, s, t): # Ensure that the shipments happen only at shipment time.
             b = inst.contractBlocks[cont]
-            if self._is_shipment_time(inst, b, t):
+            if self._is_shipment_time(inst, b, t)  or (t==0 and b.is_spot_contract and pyo.value(inst.spot_shipment) == 1):
                 return pyo.Constraint.Skip # Then don't constrain the shipment more than its existing bounds.
             else:
                 return b.shipment[s,t] == 0 # Otherwise there cannot be any sales for this contract for this hour.
@@ -1610,7 +1667,7 @@ class StochasticRecourseModel(HourlyRecourseModel):
                 return pyo.Constraint.Skip
             else:
                 if self._is_target_time(inst, b, t):
-                    return b.contract_shortfall[s,t] - b.contract_slack[s,t] == b.volume - b.contract_status[s,t] # At contract deadline we can have non-zero contract_shortfall.
+                    return b.contract_shortfall[s,t] - b.contract_slack[s,t] == b.min_volume - b.contract_status[s,t] # At contract deadline we can have non-zero contract_shortfall.
                 else:
                     return b.contract_shortfall[s,t] + b.contract_slack[s,t] == 0 # Otherwise there cannot be any shortfall.
         self.inst.shortfall_constraint = pyo.Constraint(self.inst.contracts, self.inst.S, self.inst.T, rule=contract_shortfall_rule)
@@ -1653,22 +1710,23 @@ class StochasticRecourseModel(HourlyRecourseModel):
         
         self._set_objective()
 
-        self.inst.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
+        if self.compute_duals: self.inst.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
         self.updated_constraints += ["ppa_procurement_constraint", "soc_constraint", "status_constraint", "shipment_constraint", "shortfall_constraint"]
         self.updated_constraints += ["fixed_da_constraint"]
 
-    def _get_electricity_objective_cost(self, inst):
+    def _get_electricity_objective_cost(self, inst, T=None):
+        T = T if T is not None else inst.T
         # When out_flow is positive, we are buying electricity; negative, we are selling.
         # Balancing is negatively rewarded, we do not have actual balancing/intraday prices.
         balancing_cost = sum(sum(inst.dayaheadBlocks[dayahead].ba_buy[s,t] * (1.3 if pyo.value(inst.electricity_price[s,t]) > 0 else 0.7) * inst.electricity_price[s,t] -
                                 inst.dayaheadBlocks[dayahead].ba_sell[s,t] * (1.3 if pyo.value(inst.electricity_price[s,t]) < 0 else 0.7) * inst.electricity_price[s,t]
-                                for t in inst.T for dayahead in inst.dayaheads) * inst.weights[s] for s in inst.S)
+                                for t in T for dayahead in inst.dayaheads) * inst.weights[s] for s in inst.S)
         if self.model_type == "recourse DA":
             dayahead_cost = sum(sum(inst.dayaheadBlocks[dayahead].da_buy[s,t] * inst.electricity_price[s,t] 
-                                    for t in inst.T for dayahead in inst.dayaheads) * inst.weights[s] for s in inst.S)
+                                    for t in T for dayahead in inst.dayaheads) * inst.weights[s] for s in inst.S)
         else:
             dayahead_cost = sum(sum(inst.dayaheadBlocks[dayahead].da_buy[t] * inst.electricity_price[s,t]
-                                    for t in inst.T for dayahead in inst.dayaheads) * inst.weights[s] for s in inst.S)
+                                    for t in T for dayahead in inst.dayaheads) * inst.weights[s] for s in inst.S)
         return balancing_cost + dayahead_cost
 
     def _cashflow_rule(self, inst):
@@ -1686,11 +1744,13 @@ class StochasticRecourseModel(HourlyRecourseModel):
         """ Maximize profits """
         return revenue - costs
 
-    def _set_objective(self):        
+    def _set_objective(self):
         def production_value_rule(inst):
-            production_value = sum(sum(inst.linkBlocks[link].out_flow[s,t] * inst.production_value[link] for link in inst.links for t in inst.T) * inst.weights[s] for s in inst.S)
-            remove_shipment_revenue_incentive = sum(sum(b.shipment[s,t] * (0.95 * b.price) for name, b in inst.contractBlocks.items() for t in inst.T) * inst.weights[s] for s in inst.S)
-            return production_value - remove_shipment_revenue_incentive
+            # First remove considered revenue from shipments.
+            value_stream = -sum(sum(b.shipment[s,t] * b.price for name, b in inst.contractBlocks.items() for t in inst.T if (b.carrier_in == "ammonia" and not b.is_spot_contract)) * inst.weights[s] for s in inst.S)
+            # Add estimated value of fuel production.
+            value_stream += sum(sum(inst.linkBlocks[link].out_flow[s,t] * inst.production_value[link] for link in inst.links for t in inst.T) * inst.weights[s] for s in inst.S)
+            return value_stream
         
         def state_value_rule(inst):
             storage_value = sum(sum(b.soc[s,self.decision_horizon-1] * inst.storage_value[name] for name, b in inst.storageBlocks.items()) * inst.weights[s] for s in inst.S)
@@ -1699,6 +1759,8 @@ class StochasticRecourseModel(HourlyRecourseModel):
 
         def objective_rule(inst):
             obj = self._cashflow_rule(inst)
+            # Penalize storage ever so slightly - relates to opportunity cost of missing future storage space
+            obj -= sum(sum(b.soc[s,t]*0.01/b.capacity for name, b in inst.storageBlocks.items() for t in inst.T) * inst.weights[s] for s in inst.S)
             if self.guideline == 'production_value':
                 obj += production_value_rule(inst)
             if self.objective_logic == 'value_maximization':

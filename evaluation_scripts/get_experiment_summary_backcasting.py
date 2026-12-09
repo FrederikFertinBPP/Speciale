@@ -24,23 +24,32 @@ def get_yearly_summary(trajectory, stats, rfp, year, opt_model = None):
                             time=list(np.asarray(trajectory.time)[slice_indices]),
                             env_info=list(np.asarray(trajectory.env_info)[slice_indices]) + [trajectory.env_info[max(slice_indices)+1]],
     )
-    return print_trajectory_summary(trajectory=traj_slice, stats=stats, rfp=rfp, opt_model=opt_model, plot_emissions=True)
+    return print_trajectory_summary(trajectory=traj_slice, stats=stats, rfp=rfp, opt_model=opt_model, plot_emissions=False)
 
 if __name__ == '__main__':
     documentation = False # "Backcasting"
     single_experiment_evaluation = False
     document_optimal_strategy = False
-    layout_file="article.xlsx"
-    scenario_name="100"
+    layout_file="poster.xlsx"
+    scenario_name="default"
 
-    experiments = ("backcasting_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                   "backcasting_DeterministicHA_production_value_ph_96_spot_True_out_of_sample")
     agents = ("AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                "DeterministicHA_production_value_ph_96_spot_True_out_of_sample",)
+                "DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+                )
+    agents = ("DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+              "AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+              "DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+              "RecedingHorizonAgent_ph_96_spot_True_out_of_sample",
+            )
     train_periods = np.linspace(1,4,19)
     train_periods = np.concatenate([np.linspace(1,4,19), np.linspace(4.5,10,12)])
     forecaster_types = [f"SOTA{str(round(float(train_period),2)).replace(".","_")}year" for train_period in train_periods]
+    forecaster_types = ["SOTA_combined"]
     experiments = [f"{forecaster_type}_{agent}_{scenario_name}" for agent in agents for forecaster_type in forecaster_types]
+
+    experiments = ("poster_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+                   "poster_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+                   )
 
     rfp = create_rfp(scenario_name=scenario_name, layout_file=layout_file)
     results_folder = f"setup_files/results/{layout_file.split('.')[0]}"
@@ -82,7 +91,7 @@ if __name__ == '__main__':
         emissions_summaries = []
         capture_price_summaries = []
         ppa_capacity_factors = []
-        
+
         unique_years = np.unique([trajectories[0].env_info[x]['time'].year for x in range(len(trajectories[0].reward))])
         for ix, year in enumerate(unique_years):
             if year == 2020:

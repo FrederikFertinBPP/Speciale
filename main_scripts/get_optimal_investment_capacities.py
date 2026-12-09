@@ -86,47 +86,47 @@ def main():
     allow_spot_buy = True
     scenario_name = "" # Same as default
     layout_file = "article.xlsx"
-    cvar_info = {"cvar_alpha":0.9, "cvar_beta":0.5}
-    cvar_info = None
+    cvar_infos = [None, {"cvar_alpha":0.9, "cvar_beta":0.5}]
+    #cvar_info = None
 
     #%% Preprocessing
-
-    rfp = create_rfp(scenario_name=scenario_name, layout_file=layout_file)
-    if cvar_info is not None:
-        cvar_str = str(cvar_info).replace(":","").replace("{","").replace("}","").replace("'","").replace(",","").replace(" ","_").replace(".","").replace("_cvar","")
-    else:
-        cvar_str = "risk_neutral"
-    results_folder = f"setup_files/results/{rfp.layout_file.split(".")[0]}{scenario_name}_updated"
-    os.makedirs(results_folder, exist_ok=True)
-
-    data, horizon, ppa_prices = get_data(rfp)
-    pd.DataFrame(index=[0],data=ppa_prices).to_csv(f"{results_folder}/ppa_prices-{cvar_str}.csv")
-    for name, ppa in rfp.get_ppas().items():
-        resource = ppa.parameters.get("consumes")
-        if resource in ('wind', 'solar'):
-            price = ppa_prices[resource]
+    for cvar_info in cvar_infos:
+        rfp = create_rfp(scenario_name=scenario_name, layout_file=layout_file)
+        if cvar_info is not None:
+            cvar_str = str(cvar_info).replace(":","").replace("{","").replace("}","").replace("'","").replace(",","").replace(" ","_").replace(".","").replace("_cvar","")
         else:
-            price = ppa_prices["baseload"]
-        ppa.parameters["price"] = np.round(price, 2)
+            cvar_str = "risk_neutral"
+        results_folder = f"setup_files/results/{rfp.layout_file.split(".")[0]}{scenario_name}_updated"
+        os.makedirs(results_folder, exist_ok=True)
 
-    #%% Capacity Optimization
-    capacity_planner = CapacityPlanningModel(rfp=rfp,
-                                  planning_horizon=horizon, decision_horizon=horizon,
-                                  enforce_rfnbo=True, inflexible=True,
-                                  solver=solver, allow_spot_buy=allow_spot_buy, 
-                                  capacity_planning=True, discount_rate=0.05,
-                                  cvar_info=cvar_info,
-                                  )
-    capacity_planner.initialize_model()
-    capacity_planner.build_concrete_instance(data=data)
-    capacity_planner.run(verbose=True) # Completed the run with 10 years of data in 1603 seconds, full script in 1725 seconds. With CVaR, it was 2940 seconds run with 3066 seconds full script.
-    print("Capacities optimized.")
+        data, horizon, ppa_prices = get_data(rfp)
+        pd.DataFrame(index=[0],data=ppa_prices).to_csv(f"{results_folder}/ppa_prices-{cvar_str}.csv")
+        for name, ppa in rfp.get_ppas().items():
+            resource = ppa.parameters.get("consumes")
+            if resource in ('wind', 'solar'):
+                price = ppa_prices[resource]
+            else:
+                price = ppa_prices["baseload"]
+            ppa.parameters["price"] = np.round(price, 2)
 
-    #%% Save main results:
-    capacity_planner.save_optimal_capacities(f"{results_folder}/optimal_capacities-{cvar_str}.csv")
-    capacity_planner.save_capacity_utilization_factors(f"{results_folder}/cf-{cvar_str}.csv")
-    capacity_planner.save_operational_earnings(f"{results_folder}/operational_earnings-{cvar_str}.csv")
-    print("Results saved.")
+        #%% Capacity Optimization
+        capacity_planner = CapacityPlanningModel(rfp=rfp,
+                                    planning_horizon=horizon, decision_horizon=horizon,
+                                    enforce_rfnbo=True, inflexible=True,
+                                    solver=solver, allow_spot_buy=allow_spot_buy, 
+                                    capacity_planning=True, discount_rate=0.05,
+                                    cvar_info=cvar_info,
+                                    )
+        capacity_planner.initialize_model()
+        capacity_planner.build_concrete_instance(data=data)
+        capacity_planner.run(verbose=True) # Completed the run with 10 years of data in 1603 seconds, full script in 1725 seconds. With CVaR, it was 2940 seconds run with 3066 seconds full script.
+        print("Capacities optimized.")
+
+        #%% Save main results:
+        capacity_planner.save_optimal_capacities(f"{results_folder}/new_optimal_capacities-{cvar_str}.csv")
+        capacity_planner.save_capacity_utilization_factors(f"{results_folder}/new_cf-{cvar_str}.csv")
+        capacity_planner.save_operational_earnings(f"{results_folder}/new_operational_earnings-{cvar_str}.csv")
+        print("Results saved.")
 
 #%% Timing
 import cProfile

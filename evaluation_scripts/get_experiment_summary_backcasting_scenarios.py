@@ -17,9 +17,9 @@ from evaluation_scripts.get_experiment_summary import print_trajectory_summary
 
 def get_yearly_summary(trajectory, stats, rfp, year, opt_model = None):
     day_times = np.asarray([trajectory.env_info[x]["time"].year for x in range(len(trajectory.reward))])
-    slice_indices = np.where(day_times == year)[0]
+    slice_indices = np.where(day_times == year)[0]    
     traj_slice = Trajectory(state=list(np.asarray(trajectory.state)[slice_indices]) + [trajectory.state[max(slice_indices)+1]],
-                            action=list(np.asarray(trajectory.action)[slice_indices]),
+                            action=[trajectory.action[i] for i in slice_indices],
                             reward=list(np.asarray(trajectory.reward)[slice_indices]),
                             time=list(np.asarray(trajectory.time)[slice_indices]),
                             env_info=list(np.asarray(trajectory.env_info)[slice_indices]) + [trajectory.env_info[max(slice_indices)+1]],
@@ -35,27 +35,34 @@ if __name__ == '__main__':
     results_folder = f"setup_files/results/{layout_file.split('.')[0]}"
     ppa_prices = pd.read_csv(f"{results_folder}/ppa_prices-chosen.csv")
 
-    experiments = ("backcasting_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
-                   "backcasting_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                   "backcasting_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
-                   "backcasting_RecedingHorizonAgent_ph_96_spot_True_out_of_sample",)
-    experiments = ("backcasting_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                   "SOTA1year_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                   "SOTA3year_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                   "backcasting_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
-                   "SOTA1year_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
-                   "SOTA3year_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
-                   "backcasting_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
-                   "SOTA1year_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
-                   "SOTA3year_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+    experiments = ("nSOTA_combined_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+                   "nSOTA_combined_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+                   "nSOTA_combined_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+                   "nSOTA_combined_RecedingHorizonAgent_ph_96_spot_True_out_of_sample",
                    )
+    experiments = ("flexible_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+                   "flexible_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+                   )
+    # experiments = ("backcasting_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+    #                "SOTA1year_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+    #                "SOTA3year_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+    #                "backcasting_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+    #                "SOTA1year_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+    #                "SOTA3year_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+    #                "backcasting_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+    #                "SOTA1year_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+    #                "SOTA3year_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+    #                )
 
-    scenarios = [70,80,90,100,110,120]
+    # scenarios = [70,80,90,100,110,120]
+    # experiments = ("test_BiddingCurveAgent1_D2_ph_96_spot_True",)
+    experiments = ("nSOTA_combined_RecedingHorizonAgent_ph_96_spot_True_out_of_sample",)
+    scenarios = ["100"]
     for scenario in scenarios:
         rfp = create_rfp(scenario_name=str(scenario), layout_file=layout_file)
         use_optimized_capacities = True
         if use_optimized_capacities:
-            rfp.set_capacities_from_file(f"{results_folder}/optimal_capacities-chosen.csv")
+            rfp.set_capacities_from_file(f"{results_folder}/new_optimal_capacities-chosen.csv")
         for name, ppa in rfp.get_ppas().items():
             resource = ppa.parameters.get("consumes")
             if resource in ('wind', 'solar'):

@@ -186,7 +186,7 @@ def _save_stats_and_trajectories(trajectories_, stats_, t_initial_, experiment_n
     t_stamp = get_unix_time()
     runtime = str(t_stamp - t_initial_).split('.')[0]
     t_stamp = str(t_stamp).split('.')[0]
-    _filefolder = os.getcwd() + "/experiments/" + experiment_name_ + "-runtime-" + runtime + "-tstamp-" + str(t_stamp)
+    _filefolder = os.getcwd() + "/experiments/" + experiment_name_ + "-tstamp-" + str(t_stamp) + "-runtime-" + runtime
     file_path = _filefolder + "/trajectories.pkl"
     cache_write(trajectories_, file_path, verbose=verbose)
     file_path = _filefolder + "/stats.pkl"
@@ -311,7 +311,7 @@ def train(env:Env,
                     trajectory.time.append(np.asarray(info_sp.get('time', None) if 'time' in info_s else steps))
                     break_outer = steps >= max_steps
                     break
-                obs = obs_p 
+                obs = obs_p
                 info_s = info_sp
             
             # Saving the episode

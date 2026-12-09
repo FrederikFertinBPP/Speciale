@@ -23,19 +23,22 @@ def main():
     env_config = {"allow_spot_buy": allow_spot_buy, "balancing_market": False, "verbose": True, "load_data": True, "inflexible": True}
     train_periods = np.concatenate([np.linspace(1,4,19), np.linspace(4.5,10,12)])
     forecaster_types = [f"SOTA{str(round(float(train_period),2)).replace(".","_")}year" for train_period in train_periods]
+    forecasters = ["SOTA_combined", forecaster_types[10], forecaster_types[20]]
     forecaster_types = ["SOTA_combined"]
     n_episodes = 1
     for forecaster_type in forecaster_types:
-        # scenarios = ["default",]
+        scenarios = ["default",]
+        scenarios = ["flexible_ammonia"]
         scenarios = [70, 80, 90, 100, 110, 120]
+        # scenarios = [100]
         for scenario in scenarios:
             env = get_env(RFPBackcastEnv, env_config=env_config, layout_file="article.xlsx", use_optimized_capacities=True, scenario_name=str(scenario))
             
             agent = AggregateFullHorizonAgent(env=env, solver=solver, planning_horizon=planning_horizon, documentation=False)
             
-            experiment_name = "_".join([forecaster_type, str(agent), "ph", str(planning_horizon), "spot", str(allow_spot_buy), rfp_case, str(scenario)])
+            experiment_name = "n" + "_".join([forecaster_type, str(agent), "ph", str(planning_horizon), "spot", str(allow_spot_buy), rfp_case, str(scenario)])
             print("Start experiment: ", experiment_name)
-            options = {"episode_start": pd.Timestamp("20250101 000000"), "forecaster_type": forecaster_type}
+            options = {"episode_start": pd.Timestamp("20250101 000000"), "forecaster_type": forecaster_type}#, "forecaster_types": forecasters}
             stats, trajectories = train(env, agent, num_episodes=1, verbose=True, experiment_name=experiment_name, options=options)
             agent.close()
             print(f"Scenario {scenario}kt NH3 done")

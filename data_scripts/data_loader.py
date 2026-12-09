@@ -1,3 +1,4 @@
+import os
 import pandas as pd
 
 # Token for ENTSO-E Transparency Platform: 134329c1-a120-4b33-8fa1-c96e9b46af59
@@ -112,7 +113,7 @@ class DataLoader:
 class HistoricalData(DataLoader):
     # Define API endpoint and parameters
     URL = "https://api.energidataservice.dk/dataset/"
-    ENTSOE_TOKEN = '134329c1-a120-4b33-8fa1-c96e9b46af59'
+    ENTSOE_TOKEN = os.getenv("ENTSOE_API_TOKEN")
 
     def __init__(self,
                  start:pd.Timestamp,

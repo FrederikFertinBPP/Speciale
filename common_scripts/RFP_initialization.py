@@ -37,8 +37,8 @@ class PhysicalUnit(Component):
             self.contracts = offtake_contracts
 
 class Contract(Component):
-    frequency_options = ("hourly", "daily", "monthly", "yearly")
-    frequency_period_map = {"hourly" : 1, "daily" : 24, "monthly" : 30*24, "yearly" : 8760}
+    frequency_options = ("hourly", "daily", "weekly", "monthly", "yearly")
+    frequency_period_map = {"hourly" : 1, "daily" : 24, "weekly": 24*7, "monthly" : 30*24, "yearly" : 8760}
 
     def __init__(self, name:str, parameters:dict = {}, notes:str = "") -> None:
         """
@@ -48,7 +48,10 @@ class Contract(Component):
             parameters (dict, optional): Parameters for the contract.
         """
         super().__init__(name, parameters, notes)
-        _tf = parameters.get("target_frequency")
+        self.update_target_frequency()
+
+    def update_target_frequency(self):
+        _tf = self.parameters.get("target_frequency")
         self.target_frequency = _tf if _tf in self.frequency_options else None
 
 class PPA(Component):
@@ -69,7 +72,7 @@ class Carrier():
         self.name = name
 
 class RenewableFuelPlant():
-    frequency_options = ("hourly", "daily", "monthly", "yearly")
+    frequency_options = ("hourly", "daily", "weekly", "monthly", "yearly")
     frequency_rank = dict(zip(frequency_options, range(len(frequency_options))))
     uncertainties = ["wind", "solar", "price"]
 
@@ -240,6 +243,14 @@ class RenewableFuelPlant():
         """
         return {name: cont for name, cont in self.get_contracts().items() if cont.target_frequency == "monthly"}
 
+    def get_weekly_contracts(self) -> dict:
+        """
+        Get a dict of contracts with weekly target frequency.
+        Returns:
+            list: A dict of contracts with weekly target frequency.
+        """
+        return {name: cont for name, cont in self.get_contracts().items() if cont.target_frequency == "weekly"}
+
     def get_daily_contracts(self) -> dict:
         """
         Get a dict of contracts with daily target frequency.
@@ -316,6 +327,8 @@ def create_rfp(scenario_name:str = "", layout_file:str = "rfp_layout.xlsx") -> R
             new_value = row.get("New Value")
             if _type == "contract":
                rfp.get_contract(name).parameters[parameter] = new_value
+               if parameter == "target_frequency":
+                   rfp.get_contract(name).update_target_frequency()
             elif _type == "ppa":
                 rfp.get_ppa(name).parameters[parameter] = new_value
             elif _type == "component":
@@ -324,6 +337,7 @@ def create_rfp(scenario_name:str = "", layout_file:str = "rfp_layout.xlsx") -> R
         if str(row.get("Scenario Name", "")) == str(scenario_name):
             parameter = row.get("Changed Parameter")
             if parameter in ("volume", "volume_buffer"):
+                name = row.get("Changed Object")
                 vol = rfp.get_contract(name).parameters["volume"]
                 buffer = rfp.get_contract(name).parameters["volume_buffer"]
                 rfp.get_contract(name).parameters["min_volume"] = vol * (1-buffer)

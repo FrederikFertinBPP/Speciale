@@ -82,19 +82,19 @@ set_plotting_style()
 # documentation_dir = "ppa_only_results"
 
 """ Planning strategy investigations """
-documentation_dir = "CNS_SOTA_sens_3" # "CNS_sensitivity", "CNS_SOTA_sensitivity", "CNS", "CNS_SOTA_sens_2", "CNS_SOTA_sens_3"
-if documentation_dir == "CNS_sensitivity":
-    experiments = ("minload_pwl_DeterministicHA_production_value_ph_96_spot_True_small",
-                        "minload_pwl_ramp_DeterministicHA_production_value_ph_96_spot_True_small",
-                        "planningsensitivity_DeterministicHA_production_value_ph_96_spot_True_small",
-                        "test_AggregateFullHorizonAgent_ph_96_spot_True_small")
+documentation_dir = "new_CNS_sensitivity" # "CNS_sensitivity", "CNS_SOTA_sensitivity", "CNS", "CNS_SOTA_sens_2", "CNS_SOTA_sens_3"
+
+if documentation_dir == "new_CNS_sensitivity":
+    # experiments = ("minload_pwl_DeterministicHA_production_value_ph_96_spot_True_small",
+    #                     "minload_pwl_ramp_DeterministicHA_production_value_ph_96_spot_True_small",
+    #                     "planningsensitivity_DeterministicHA_production_value_ph_96_spot_True_small",
+    #                     "test_AggregateFullHorizonAgent_ph_96_spot_True_small")
 
     scenarios = [70, 80, 90, 100, 110, 120]
-    agents = ("backcasting_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
-                "backcasting_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
-                "backcasting_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
-                "backcasting_RecedingHorizonAgent_ph_96_spot_True_out_of_sample",
-                )
+    agents = ("nSOTA_combined_DeterministicHA_hourly_target_ph_96_spot_True_out_of_sample",
+                   "nSOTA_combined_AggregateFullHorizonAgent_ph_96_spot_True_out_of_sample",
+                   "nSOTA_combined_DeterministicHA_production_value_ph_96_spot_True_out_of_sample",
+                   "nSOTA_combined_RecedingHorizonAgent_ph_96_spot_True_out_of_sample",)
     experiments = [f"{agent}_{str(scenario)}_years" for agent in agents for scenario in scenarios]
     colors = ['dodgerblue'] * len(scenarios) + ['darkolivegreen'] * len(scenarios) + ['darkmagenta'] * len(scenarios) + ['saddlebrown'] * len(scenarios) # Customize as needed
 elif documentation_dir == "CNS":
@@ -138,7 +138,8 @@ if documentation_dir == "CNS_SOTA_sens_2":
                 "DeterministicHA_production_value_ph_96_spot_True_out_of_sample",)
     agent_names = ["Aggregative", "ISP"]
     forecaster_types = [f"SOTA{str(round(float(train_period),2)).replace(".","_")}year" for train_period in train_periods]
-    experiments = [f"{forecaster_type}_{agent}_100_years" for agent in agents for forecaster_type in forecaster_types]
+    forecaster_types += ["SOTA_combined"]
+    experiments = [f"{forecaster_type}_{agent}_default_years" for agent in agents for forecaster_type in forecaster_types]
     colors = ['darkolivegreen'] * len(forecaster_types) + ['darkmagenta'] * len(forecaster_types) # Customize as needed
 if documentation_dir == "CNS_SOTA_sens_3":
     train_periods = np.linspace(1,4,19)
@@ -147,6 +148,7 @@ if documentation_dir == "CNS_SOTA_sens_3":
                 "DeterministicHA_production_value_ph_96_spot_True_out_of_sample",)
     agent_names = ["Aggregative", "ISP"]
     forecaster_types = [f"SOTA{str(round(float(train_period),2)).replace(".","_")}year" for train_period in train_periods]
+    forecaster_types += ["SOTA_combined"]
     experiments = [f"{forecaster_type}_{agent}_flexible_contract_years" for agent in agents for forecaster_type in forecaster_types]
     colors = ['darkolivegreen'] * len(forecaster_types) + ['darkmagenta'] * len(forecaster_types) # Customize as needed
 
@@ -597,11 +599,11 @@ if documentation_dir == "scenario_comparisons":
     plt.savefig(f"documentation/{documentation_dir}/scatterplots.png")
     plt.close()
 
-if documentation_dir == "CNS_sensitivity":
+if documentation_dir in ["CNS_sensitivity", "new_CNS_sensitivity"]:
     df = pd.DataFrame()
     for name, r in results_dict.items():
         df[name] = r["Profit Percentage [%]"]
-    agent_names = ["Fixed",
+    agent_names = ["Constant",
                    "Aggregative",
                    "ISP",
                    "Receding"]
@@ -677,36 +679,84 @@ if documentation_dir == "CNS_sensitivity":
     fig, ax = plt.subplots(figsize=(12,8))
     x = np.asarray(x)
     (dfi, dfi_name) = dfs[0], dfs_names[0]
+    markers = ["s", "o", "*", "v", ]
+    markersizes = [10,10,10,10 ]
     for ix, agent in enumerate(agents):
         slice_ = (len(scenarios)*ix,len(scenarios)*(ix+1))
         df_ = dfi.iloc[:,slice_[0]:slice_[1]]
-        # box = ax.scatter(x, df_.mean(axis=0), color=colors[slice_[0]:slice_[1]], marker="x", s=100, label=agent_names[ix])
-        box = ax.plot(x, df_.mean(axis=0), color=colors[slice_[0]], marker="o", markersize=10, label=agent_names[ix])
+        box = ax.plot(x, df_.mean(axis=0), color=colors[slice_[0]], marker=markers[ix], markersize=markersizes[ix], label=agent_names[ix])
         if dfi_name == "EBITDA [€ million]":
-            #ax.fill_between(x, df_.quantile(0.2, axis=0), df_.quantile(0.8, axis=0), color=colors[slice_[0]], alpha=0.2)
             if ix==len(agents)-1:
                 df_ = df_optimals.iloc[:,slice_[0]:slice_[1]]
-                box = ax.plot(x, df_.mean(axis=0), color='black', marker="o", markersize=10, label="Hindsight")
-    ax.set_xlim(x[0]-5,x[-1]+5)
+                box = ax.plot(x, df_.mean(axis=0), color='black', marker="$H$", markersize=10, label="Hindsight", linestyle="--")
+    ax.axvline(100,linestyle="--",alpha=0.3, color="black")
+    ax.annotate("Base\ncontract",xy=(100,22),va="center",ha="center")
+    ax.set_xlim(x[0]-2,x[-1]+2)
     ax.set_xticks(x)
-    ax.set_xlabel(r"Contracted Volume [kt NH$_3$/yr]")
+    ax.set_xlabel(r"Contracted volume [kt NH$_3$/yr]")
     ax.set_ylabel(dfi_name)
     ax.legend(ncol=1, loc="best", fontsize=18)
+    ax.grid(axis='y')
     x_lims = ax.get_xlim()
+
+    # --- secondary x-axis, moved to the bottom ---
     ax2 = ax.twiny()
     ax2.grid(False)
     conv = lambda x: ((x*1000) / (15.9242*8760) * 100).astype(int)
     ticks = conv(x)
     ax2.set_xticks(ticks)
+
+    # move ticks, tick labels, and axis label from top to bottom
+    ax2.xaxis.set_ticks_position("bottom")
+    ax2.xaxis.set_label_position("bottom")
     ax2.tick_params(axis='x', labelcolor='black')
+
+    # push the whole spine further down so it doesn't collide with the first axis
+    ax2.spines["bottom"].set_position(("outward", 60))
+    ax2.spines["top"].set_visible(False)   # hide the now-unused top spine
+    ax2.spines["right"].set_visible(False)
+    ax2.spines["left"].set_visible(False)
+
     ax2.set_xlim(left=conv(x_lims[0]), right=conv(x_lims[1]))
-    ax2.spines["top"].set_position(("outward", 0))
-    ax2.set_xlabel(r"Fuel synthesis - CF (%)")
-    # ax.set_ylim(bottom=0)
-    # fig.tight_layout(rect=[0,0.1,1,1])
-    ax.set_ylim(bottom=20, top=45)
+    ax2.set_xlabel(r"NH$_3$ synthesis - average CF [%]")
+
+    ax.set_ylim(bottom=20, top=50)
+    sns.despine(ax=ax)
     plt.tight_layout()
-    plt.savefig(f"documentation/{documentation_dir}/scatterplot.png")
+    plt.savefig(f"documentation/{documentation_dir}/scatterplot.pdf", dpi=600)
+    plt.close()
+
+    prices = [800,900,1000,1100]
+    fig, axs = plt.subplots(2,2,figsize=(16,12),sharex=True,sharey=True)
+    axs[1,0].set_xlabel(r"Contracted volume [kt NH$_3$/yr]")
+    axs[1,1].set_xlabel(r"Contracted volume [kt NH$_3$/yr]")
+    axs[0,0].set_ylabel("EBITDA [M€]")
+    axs[1,0].set_ylabel("EBITDA [M€]")
+    axs = axs.flatten()
+    for ax_ix,price in enumerate(prices):
+        ax=axs[ax_ix]
+        x = np.asarray(x)
+        (dfi, dfi_name) = dfs[0], dfs_names[0]
+        
+        for ix, agent in enumerate(agents):
+            slice_ = (len(scenarios)*ix,len(scenarios)*(ix+1))
+            df_ = dfi.iloc[:,slice_[0]:slice_[1]]
+            box = ax.plot(x, df_.mean(axis=0) + np.asarray(scenarios) * 1000 * (price-1100) /10**6, color=colors[slice_[0]], marker=markers[ix], markersize=10, label=agent_names[ix])
+            if dfi_name == "EBITDA [€ million]":
+                if ix==len(agents)-1:
+                    df_ = df_optimals.iloc[:,slice_[0]:slice_[1]]
+                    box = ax.plot(x, df_.mean(axis=0) + np.asarray(scenarios) * 1000 * (price-1100) /10**6, color='black', marker="$H$", markersize=10, label="Hindsight",linestyle="--")
+        ax.set_xlim(x[0]-1,x[-1]+1)
+        ax.set_xticks(x)
+        x_lims = ax.get_xlim()
+        ax.grid(axis="y")
+        ax.set_ylim(bottom=-5, top=50)
+        ax.set_title(r"NH$_3$ price: " + str(price) + " €/t")
+    hl,lb = ax.get_legend_handles_labels()
+    fig.legend(handles=hl,labels=lb,ncol=5, bbox_to_anchor=(0.5,0.06), loc="upper center")
+    sns.despine()
+    fig.tight_layout(rect=[0,0.05,1,1])
+    plt.savefig(f"documentation/{documentation_dir}/ammoniaprice_scatterplots.pdf", dpi=600)
     plt.close()
 
 if documentation_dir == "CNS_SOTA_sensitivity":
@@ -787,7 +837,7 @@ if documentation_dir == "CNS_SOTA_sens_2" or documentation_dir == "CNS_SOTA_sens
     ax.set_xticks([0,1])
     ax.set_xticklabels(agent_names,fontweight="bold")
     ax.set_ylim(32,42)
-
+    sns.despine()
     plt.tight_layout()
     plt.savefig(f"documentation/{documentation_dir}/ebitda_boxplot_comparison.png")
     plt.close()
@@ -810,14 +860,16 @@ if documentation_dir == "CNS_SOTA_sens_2" or documentation_dir == "CNS_SOTA_sens
     ax.set_xticks([0,1])
     ax.set_xticklabels(["Risk-Neutral", "CVaR-Aware"], fontweight="bold")
     ax.set_ylim(0,160)
-
+    sns.despine()
     plt.tight_layout()
     plt.savefig(f"documentation/{documentation_dir}/ebitdas_insample.png")
     plt.close()
 
+    flag = "SOTA_combined" in forecaster_types
     fig,ax = plt.subplots(figsize=(12,8))
-    plt.scatter(train_periods, ebitdas[0,:],label="Aggregative")
-    plt.scatter(train_periods, ebitdas[1,:],label="ISP")
+
+    plt.scatter(train_periods, (ebitdas[0,:-1] if flag else ebitdas[0,:]),label="Aggregative")
+    plt.scatter(train_periods, (ebitdas[1,:-1] if flag else ebitdas[1,:]),label="ISP")
     plt.legend()
     plt.xlabel("Training Period (years)")
     plt.ylabel("M€")

@@ -22,7 +22,7 @@ if __name__ == "__main__":
     import xgboost as xgb
 
     start   = pd.Timestamp('20240101', tz='UTC')
-    end     = pd.Timestamp('20241231', tz='UTC')
+    end     = pd.Timestamp('20250101', tz='UTC')
     data_object = HistoricalData(start=start, end=end, country_code='PT', server='ENTSOE')
 
     df_ren_prices = pd.read_csv("historical_data/clean_dataframes/server-ENTSOEcountry-PT2024-01-01to2024-12-31.csv", index_col=0)
@@ -31,7 +31,7 @@ if __name__ == "__main__":
     df_emissions = pd.read_csv(f"historical_data/PT_2024_hourly_emissions.csv", index_col=0)
     df_emissions.index = pd.to_datetime(df_emissions.index, utc=True)
 
-    df_features = data_object.data.loc[data_object.data.index.year == 2024, ["price", "solar", "wind", "Actual Load"]]
+    df_features = data_object.data.loc[data_object.data.index.year == 2024, ["price", "wind", "solar",]]
     X = df_features
     y = df_emissions[["Carbon intensity gCO₂eq/kWh (Life cycle)"]] / 1000 # tCO2eq/MWh
     model = LinearRegression()

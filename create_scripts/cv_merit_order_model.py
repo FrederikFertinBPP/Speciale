@@ -94,6 +94,7 @@ from scipy import stats
 import pmdarima as pm
 import pandas as pd
 import matplotlib.pyplot as plt
+import seaborn as sns
 
 residuals = y.values.flatten() - y_pred.flatten()
 
@@ -134,6 +135,7 @@ ax.set_ylabel("Sample quantiles")
 ax.set_title("Normal QQ Plot of Residuals")
 ax.legend()
 
+sns.despine()
 plt.tight_layout()
 plt.savefig(f'documentation/correlation_mom_residuals.png')
 plt.close()
